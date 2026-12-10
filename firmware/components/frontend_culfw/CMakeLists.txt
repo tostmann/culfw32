@@ -39,7 +39,7 @@ idf_component_register(
     SRCS         "src/frontend_culfw.cpp"
     INCLUDE_DIRS "include" "${CMAKE_CURRENT_BINARY_DIR}/include"
     REQUIRES     frontend renderer rf_manager nvs_eeprom led_drv wifi_drv eth_drv transport_tcpserver config_registry rf_stats system_monitor
-    PRIV_REQUIRES rf_proto_moritz rf_proto_asksin rf_proto_slowrf rf_proto_native rf_proto_fastrf rf_proto_wmbus rf_proto_hmip rf_proto_dudette esp_timer transport_usbcdc transport_websocket transport_txq
+    PRIV_REQUIRES fband rf_proto_moritz rf_proto_asksin rf_proto_slowrf rf_proto_native rf_proto_fastrf rf_proto_wmbus rf_proto_hmip rf_proto_dudette esp_timer transport_usbcdc transport_websocket transport_txq
 )
 
 # Damit der generated header VOR dem Compile da ist (configure_file haengt

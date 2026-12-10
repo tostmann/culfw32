@@ -174,6 +174,18 @@ private:
     // Quittung auf die Antwort T verworfen, die naechste Anfrage dreimal
     // (T+472/732/992) ins Leere, die Wiederholung des Melders erst T+1084
     // quittiert, danach kein Versuch mehr -- "1 CMDs_pending".
+    //
+    // Ebenso gehalten wird nach einem Weckrahmen oder einer Auftragsantwort mit
+    // Weck-Flag (Review 0229b M1), auf die wake_reply_() mit A112 antwortet: vom
+    // Empfang des Rahmens bis zur Quittung des Geraets auf das A112, laengstens
+    // kWakeAckWaitUs nach dessen Start. Diese Quittung gibt den Auftrag frei;
+    // ist er da schon angenommen, beginnt er kResendAfterAckUs nach ihr (auch
+    // der erste Versuch). Ein Auftrag, der erst nach der Quittung ankommt, geht
+    // sofort hinaus wie nach der Selbstquittung (note_ack_sent_; FHEM schickt
+    // ihn direkt nach dem Weckrahmen, Review 0229 N2). Entfaellt das A112, geht
+    // der Auftrag sofort hinaus. Das Halten setzt wake_reply_() erst, nachdem
+    // der Rahmen an die Hosts ging; ein Auftrag, der in dieser Zeit ankommt,
+    // geht ungehalten hinaus (Review 0229-release N5, nicht beobachtet).
     struct SendJob {
         bool       active = false;
         uint32_t   gen    = 0;          // zaehlt je Auftrag hoch
@@ -184,7 +196,17 @@ private:
         uint8_t    dst[3]{};
         uint8_t    msg[64]{};           // [0] = Laenge, [1..] = Klartext ab Zaehler
         uint32_t   t_start = 0;         // Annahme (esp_timer, untere 32 Bit)
-        uint32_t   resend_at_us = 0;    // Zusatzsendung ab hier (0 = keine), setzt auto_ack_()
+        uint32_t   resend_at_us = 0;    // naechste Sendung ab hier (0 = keine): auto_ack_(), note_wake_acked_()
+        // Start der letzten Sendung (0 = noch keine), fuer note_wake_acked_() und
+        // die Antwortpruefung in on_asksin_rx_(). Gesetzt erst nach der Rueckkehr
+        // von tx(): bei kurzen Rahmen 20..30 ms nach dem Start (30 ms Wartezeit im
+        // 10-ms-Tick), bei laengeren entsprechend spaeter. Eine Antwort ist
+        // fruehestens rund 17 ms nach dem Ende dieses Rahmens fertig empfangen; im
+        // Bench begann die Quittung der Referenz einmal 23 ms nach dem Start
+        // (fertig nach rund 47 ms), beim HM-CC-RT-DN ueber 100 ms danach (Review
+        // 0229 N3, 0229b N4). Kommt eine Antwort doch davor, geht sie als `05`
+        // hinaus und der Auftrag wird wiederholt.
+        uint32_t   sent_at_us   = 0;
     };
     static constexpr uint32_t kJobDeadlineUs  = 5'000'000;
     static constexpr uint32_t kRetryLockMs    = 300;   // Slot-Sperre fuer Wiederholungen
@@ -197,7 +219,9 @@ private:
     // (z. B. 17:37, Quittung 95 bei 08649320, Anfrage 96 bei 08649444, Antwort
     // bei 08649568). Eine Anfrage 28 ms nach unserer Quittung beantwortete er
     // einmal (17:23, 07812800/07812828/07812952) -- dafuer gibt es nur diesen
-    // einen Beleg, deshalb die 124 ms.
+    // einen Beleg, deshalb die 124 ms. Nach der Quittung eines Geraets auf ein
+    // A112 sendete tsculfw den Befehl ebenso 124 ms spaeter (Mitschnitt
+    // 10.12.2026, HM-CC-RT-DN).
     static constexpr int      kMaxExtraSends    = 2;
     static constexpr uint32_t kResendAfterAckUs = 124'000;
     // Halten nach verworfener Quittung. Der HM-SEN-MDIR-SM wiederholte in den
@@ -235,6 +259,47 @@ private:
     void        note_ack_pending_(const uint8_t* id, uint32_t air_start_us);
     void        note_ack_dropped_(const uint8_t* id);
     void        note_ack_sent_(const uint8_t* id, uint32_t sent_at_us);
+    // Aus wake_reply_(): A112 an id (Zaehler cnt, Absender own) gesendet (Start
+    // sent_at_us) bzw. entfallen. Aus on_asksin_rx_(): ist Rahmen m (Start
+    // ack_start_us) die Quittung des Geraets auf das offene A112, gibt
+    // note_wake_acked_() beim ersten Mal den Auftrag an das Geraet frei und
+    // liefert true, danach nur noch fuer deren Repeater-Kopie (0x40, bis
+    // kCopyWindowUs): eine spaetere Quittung mit demselben Zaehler kann die
+    // Antwort auf einen Auftrag mit diesem Zaehler sein. Ist ein solcher
+    // Auftrag seit dem A112 schon gesendet (SendJob::sent_at_us), gehoert jede
+    // Quittung ab dieser Sendung ihm, auch wenn die aufs A112 fehlte. Ein A112
+    // ohne Quittung verfaellt mit der ersten Quittung nach kWakeAckMatchUs.
+    void        note_wake_sent_(const uint8_t* id, uint8_t cnt, const uint8_t* own,
+                                uint32_t sent_at_us);
+    void        note_wake_dropped_(const uint8_t* id);
+    bool        note_wake_acked_(const uint8_t* m, uint32_t ack_start_us);
+    // job_mtx_ MUSS gehalten sein. true = m (Start start_us) ist die Quittung
+    // auf das zuletzt gesendete A112: Typ 02, gleicher Zaehler, vom Geraet an
+    // den Absender des A112, hoechstens kWakeAckMatchUs nach dessen Start.
+    bool        wake_ack_match_(const uint8_t* m, uint32_t start_us) const;
+    // Zuletzt gesendetes A112 (job_mtx_). Nur eines zugleich: ein zweites, auf
+    // einen Weckrahmen oder eine Auftragsantwort mit Weck-Flag, auch eines
+    // anderen Geraets, ueberschreibt das erste, dessen Auftrag dann erst nach
+    // Ablauf des Haltens sendet (Review 0229b N2).
+    struct WakePending {
+        bool     active = false;
+        bool     acked  = false;    // Quittung schon gesehen, Auftrag freigegeben
+        uint8_t  id[3]{};           // Geraet
+        uint8_t  own[3]{};          // Absender des A112 (eigene HMID)
+        uint8_t  cnt = 0;           // Zaehler des Weckrahmens und des A112
+        uint32_t sent_at_us = 0;    // Start des A112 (esp_timer, untere 32 Bit)
+        uint32_t acked_at_us = 0;   // Start der ersten Quittung darauf
+    };
+    WakePending wake_{};
+    // Auftraege an das Geraet bis zu seiner Quittung auf das A112 halten,
+    // laengstens so lange ab dessen Start. Im tsculfw-Mitschnitt vom 10.12.2026
+    // quittierte ein HM-CC-RT-DN 128 ms nach dem Start des A112; Reserve wie
+    // bei kHoldPendingUs. Eine spaetere Quittung zaehlt bis kWakeAckMatchUs
+    // noch (dann als Zusatzsendung des Auftrags).
+    static constexpr uint32_t kWakeAckWaitUs  = 250'000;
+    static constexpr uint32_t kWakeAckMatchUs = 1'000'000;
+    static_assert(kWakeAckMatchUs > kWakeAckWaitUs, "Zuordnung muss das Halten abdecken");
+    static_assert(kWakeAckWaitUs <= kHoldAfterDropUs, "hold_left_ raeumte das Halten sonst als Ueberlauf");
 
     // Ein echtes Modul empfaengt immer BidCoS. Ist Slot 0 frei (nach dem Boot:
     // start() aktiviert nichts mehr) oder steht er auf einer anderen Klasse
@@ -263,6 +328,8 @@ private:
         // steht, quittiert das Modul einen Weckrahmen (Flag 0x02) dieses
         // Geraets mit dem Wach-Bit (Flag 0x81), damit es auf die Befehle
         // wartet; alle anderen Quittungen bleiben 0x80 — siehe auto_ack_().
+        // Einen Weckrahmen ohne Quittungswunsch beantwortet es mit A112 —
+        // siehe wake_reply_().
         bool    wakeup;
     };
     int      peer_index_(const uint8_t* id) const;     // peer_mtx_ MUSS gehalten sein; -1 = unbekannt
@@ -281,6 +348,22 @@ private:
     static constexpr uint32_t kAutoAckLateMs  = 200;
     static_assert(kHoldPendingUs >= kAutoAckLateMs * 1000u, "Halten muss die Quittungsfrist abdecken");
     void     auto_ack_(const struct AskSinFrame& af, uint32_t air_start_us);
+    // Weckrahmen ohne Quittungswunsch (Flag 0x02 ohne 0x20, etwa der
+    // Statusrahmen `8610` eines HM-CC-RT-DN) von einem Peer mit
+    // gesetztem Wakeup-Byte mit `A112` ("Daten fuer dich, bleib wach")
+    // beantworten. FHEM sendet A112 bei HMLAN und HMUARTLGW nicht selbst
+    // (10_CUL_HM.pm Rev. 26934, 3803 ff.: "HMLAN and HMUARTLGW does it
+    // automatically"; 1580-1582: HMLAN sendet A112, wenn das Wakeup-Bit steht;
+    // 00_HMUARTLGW.pm Rev. 25203, 1674: "it's automatically generated by the
+    // device"), sondern schickt den wartenden Befehl gleich nach dem
+    // Weckrahmen. Bis 0.2.28 sendete der Stick kein A112, der Befehl
+    // ging sofort hinaus, und der Thermostat nahm ihn nicht an (Nutzerbericht
+    // 10.12.2026). Ablauf wie tsculfw im Mitschnitt desselben Nutzers: A112
+    // mit dem Zaehler des Weckrahmens und Flag A1, kAutoAckStartUs nach dessen
+    // Start; der Auftrag an das Geraet wartet auf dessen Quittung und geht
+    // kResendAfterAckUs nach ihr hinaus. Was ein echtes HM-MOD-RPI-PCB hier
+    // sendet, ist nicht gemessen. Laeuft im AskSin-RX-Task wie auto_ack_().
+    void     wake_reply_(const struct AskSinFrame& af, uint32_t air_start_us);
 
     // Repeater-Kopien (Flag 0x40). Ein BidCoS-Repeater sendet einen Rahmen mit
     // RPTEN (0x80) noch einmal, mit 0x40 und sonst gleich, 44 ms nach dem Start

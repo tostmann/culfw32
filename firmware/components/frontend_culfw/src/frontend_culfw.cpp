@@ -8,6 +8,7 @@
 #include "rf_manager.hpp"
 #include "nvs_eeprom.hpp"
 #include "culfw_ee_addr.hpp"
+#include "fband.hpp"
 #include "led_drv.hpp"
 #include "moritz_rf.hpp"
 #include "asksin_rf.hpp"
@@ -506,7 +507,8 @@ void CulfwFrontend::register_codecs() {
 
 namespace {
 
-void handle_V(std::span<const char> args, Transport* src, uint8_t slot_id, RfManager* mgr) {
+void handle_V(std::span<const char> args, Transport* src, uint8_t slot_id, RfManager* mgr,
+              NvsEeprom* eeprom) {
     if (!args.empty() && args[0] == 'H') {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%s\r\n", CULFW_HW_REVISION);
@@ -676,11 +678,22 @@ void handle_V(std::span<const char> args, Transport* src, uint8_t slot_id, RfMan
 #else
     constexpr const char* kDudetteCap = "";
 #endif
+    // Board-Kennung nach der Hardware (a-culfw fncollection.c:419, MARK433),
+    // F-Band nach FREQ2..0 in EE_CC1100_CFG (a-culfw IS433MHZ, gesetzt von
+    // checkFrequency() beim Boot, bei `W` auf 0x0F..0x11 und beim Werksreset;
+    // es liest immer diese drei EEPROM-Bytes).
+    const char* board = fband::board_is_433() ? CULFW_BOARD_ID433 : CULFW_BOARD_ID;
+    bool f433 = false;
+    if (eeprom) {
+        f433 = fband::freq_is_433(eeprom->read_byte(ee::CC1100_CFG + 0x0D),
+                                  eeprom->read_byte(ee::CC1100_CFG + 0x0E),
+                                  eeprom->read_byte(ee::CC1100_CFG + 0x0F));
+    }
     char buf[160];
     std::snprintf(buf, sizeof(buf),
         "V %s %s Build: %s (%s) %s (F-Band: %s)%s\r\n",
         CULFW_VERSION, CULFW_FW_NAME, CULFW_BUILD_NUM, CULFW_BUILD_DATE,
-        CULFW_BOARD_ID, CULFW_FBAND, kDudetteCap);
+        board, f433 ? "433MHz" : "868MHz", kDudetteCap);
     write_prefixed(src, slot_id, buf);
 }
 
@@ -3028,7 +3041,7 @@ void dispatch_line(std::span<const char> line, Transport* src, const FrontendSer
     char tag = line[0];
     auto args = line.subspan(1);
     switch (tag) {
-        case 'V': handle_V(args, src, slot_id, s.rf_manager); break;
+        case 'V': handle_V(args, src, slot_id, s.rf_manager, s.eeprom); break;
         case 'C': handle_C(args, src, slot_id, s.rf_manager); break;
         case 'R': handle_R(args, src, slot_id, s.rf_manager, s.eeprom); break;
         case 'W': handle_W(args, src, slot_id, s.rf_manager, s.eeprom); break;

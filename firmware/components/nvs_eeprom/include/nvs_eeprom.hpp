@@ -71,7 +71,8 @@ private:
 // Reset auszuloesen — Caller entscheidet ob ein Restart folgt (`e\n` ja, `ex\n`
 // nein, Boot-Pfad bei Magic-Mismatch nein).
 //   * EE_MAGIC          = (1, 26)
-//   * EE_CC1100_CFG     = CC1100_CFG_DEFAULTS (41 bytes)
+//   * EE_CC1100_CFG     = CC1100_CFG_DEFAULTS (41 bytes); auf der 433er-
+//                         Hardware (fband::board_is_433()) FREQ2..0 = 10:B0:71
 //   * EE_CC1100_PA      = Profil 8 (5 dBm no PA ramping, 8 bytes) — via cc_set_pa()
 //   * EE_CC1100_CFG[0x22] FREND0 = 0x11 (no PA ramping)
 //   * EE_RF_ROUTER_ID   = 0

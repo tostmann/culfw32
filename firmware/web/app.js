@@ -23,12 +23,27 @@ function $(id) { return document.getElementById(id); }
 function wsURL(path) {
   return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
 }
+// Terminal-Ausgabe begrenzt: jede Nachricht der TTY-Verbindung wird ein
+// <span>. Die Verbindung bleibt nach dem ersten Besuch des Terminal-Reiters
+// offen, auch hinter anderen Reitern; ohne Grenze wuchs die Seite bei
+// laufendem Funkempfang ueber Nacht, bis dem Browser der Speicher ausging
+// (Nutzerbericht 10.12.2026). Es bleiben die letzten TERM_MAX_NODES
+// Nachrichten, zusammen hoechstens etwa TERM_MAX_CHARS Zeichen.
+const TERM_MAX_NODES = 2000;
+const TERM_MAX_CHARS = 500000;
+let termChars = 0;
 function logTerm(text, cls) {
   const out = $('term-output');
   const span = document.createElement('span');
   if (cls) span.className = cls;
   span.textContent = text;
   out.appendChild(span);
+  termChars += text.length;
+  while (out.firstChild && out.firstChild !== span &&
+         (out.childNodes.length > TERM_MAX_NODES || termChars > TERM_MAX_CHARS)) {
+    termChars = Math.max(0, termChars - out.firstChild.textContent.length);
+    out.removeChild(out.firstChild);
+  }
   out.scrollTop = out.scrollHeight;
 }
 
@@ -1217,7 +1232,7 @@ function termConnect() {
   termWS.onerror = () => { logTerm('-- error --\n', 'err'); };
 }
 
-window.termClear = () => { $('term-output').innerHTML = ''; };
+window.termClear = () => { $('term-output').innerHTML = ''; termChars = 0; };
 
 const termInput = $('term-input');
 termInput.addEventListener('keydown', e => {

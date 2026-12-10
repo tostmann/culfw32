@@ -22,8 +22,11 @@ constexpr const char* CULFW_VERSION    = "@CULFW_VERSION_FULL@";
 constexpr const char* CULFW_FW_NAME    = "CULFW32";
 constexpr const char* CULFW_BUILD_NUM  = "@CULFW_BUILD_NUM@";
 constexpr const char* CULFW_BUILD_DATE = __DATE__;
-constexpr const char* CULFW_BOARD_ID   = "CUL868";
-constexpr const char* CULFW_FBAND      = "868MHz";
+// Board-Kennung wie a-culfw BOARD_ID_STR / BOARD_ID_STR433: CUL433, wenn die
+// 433-MHz-Kennung gesetzt ist (fband::board_is_433()). Das `(F-Band: …)`
+// rechnet `V` zur Laufzeit aus FREQ2..0 in EE_CC1100_CFG.
+constexpr const char* CULFW_BOARD_ID    = "CUL868";
+constexpr const char* CULFW_BOARD_ID433 = "CUL433";
 
 // Numeric Build-Number fuer Asset-Cache-Buster, ConfigRegistry, etc.
 constexpr int CULFW_BUILD_NUM_INT      = @CULFW_BUILD_NUM@;

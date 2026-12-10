@@ -8,6 +8,7 @@
 #include "transport_usbcdc.hpp"
 #include "led_drv.hpp"
 #include "culfw_ee_addr.hpp"
+#include "fband.hpp"
 #include "culfw_ee_defaults.hpp"
 #include "nvs_eeprom.hpp"
 #include "config_registry.hpp"
@@ -1370,6 +1371,10 @@ extern "C" void app_main(void) {
     if (auto e = SystemMonitor::instance().init(); e != ESP_OK) {
         ESP_LOGW(TAG, "system_monitor init: %s", esp_err_to_name(e));
     }
+
+    // 433-MHz-Kennung (R20 an CONFIG_CULFW32_FBAND433_PIN) einmal lesen, bevor
+    // ein Werksreset sie braucht. Danach sind Pull-up und Eingang des Pins aus.
+    fband::board_is_433();
 
     // Magic-Cookie pruefen wie a-culfw `eeprom_init()` (fncollection.c:235).
     // Bei Mismatch (Erst-Boot, NVS gewipt, Format-Bruch) silent factory_reset.

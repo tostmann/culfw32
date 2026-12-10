@@ -5,6 +5,7 @@
 
 #include "fastrf_rf.hpp"
 #include "fastrf_cfg.hpp"
+#include "fband.hpp"
 #include "rf_stats.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -217,6 +218,18 @@ esp_err_t FastRfRF::start(uint8_t slot_id, CC1101Driver& drv) {
     if (auto e = push_cfg(drv, FASTRF_CFG, sizeof(FASTRF_CFG) / 2); e != ESP_OK) {
         ESP_LOGE(TAG, "FASTRF_CFG push failed: %s", esp_err_to_name(e));
         return e;
+    }
+    // a-culfw cc_factory_reset() setzt auf der 433er-Hardware auch in
+    // EE_FASTRF_CFG FREQ2..0 = 433,92 MHz, fastrf laedt dort aus dem EEPROM.
+    // CULFW32 laedt die Tabelle aus dem Flash, deshalb hier vor dem SCAL.
+    if (fband::board_is_433()) {
+        for (uint8_t i = 0; i < 3; ++i) {
+            if (auto e = drv.write_reg(static_cast<uint8_t>(0x0D + i), fband::kFreq433[i]);
+                e != ESP_OK) {
+                ESP_LOGE(TAG, "FREQ 433 write failed: %s", esp_err_to_name(e));
+                return e;
+            }
+        }
     }
 
     // SCAL mit Lock-Pruefung (SWRS061I §22.1 p.58: FSCAL1 != 0x3F == Lock).

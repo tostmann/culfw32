@@ -8,8 +8,9 @@ menu "CULFW32: CC1101 Driver (Slot 0)"
     # Pin-Defaults = CUL32-Serienhardware (CUL60.sch, ESP32-C6-MINI-1-H4 + CC1101RTKR).
     # SPI laeuft ueber RN3 (4x 33R Serienwiderstaende), GDOs ueber RN2:
     #   RN3: IO21<->MOSI, IO19<->SCK, IO20<->MISO, IO18<->SS(CC1101 CS)
-    #   RN2: IO2<->GDO0, IO3<->GDO2   (IO4/IO5 liegen auf den unbeschalteten
-    #        Reservenetzen GDO3/CC_RST — nicht verwenden)
+    #   RN2: IO2<->GDO0, IO3<->GDO2
+    #   IO4 traegt nur R20 nach GND, die 433-MHz-Kennung (Komponente fband);
+    #   IO5 ist unbeschaltet.
     # GPIO18..21 sind auf dem C6 SDIO/FSPICS2..5, also KEINE IOMUX-Datenpins fuer
     # SPI2 -> das Routing laeuft ueber die GPIO-Matrix. Bei <= 10 MHz unkritisch.
     # IO19/20/21 liegen zusaetzlich am FFC J1 (Erweiterungsmodul teilt den Bus) —

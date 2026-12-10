@@ -1,0 +1,30 @@
+menu "CULFW32: Frequenzband (433/868 MHz)"
+
+    config CULFW32_FBAND433_PIN
+        int "GPIO der 433-MHz-Kennung (-1 = keine)"
+        range -1 30
+        default 4
+        help
+            Gegenstueck zu a-culfw MARK433 (CUL V3: PB6 mit Pull-up, auf der
+            433er-Hardware nach GND). CUL60/CUL61: R20 von IO4 nach GND ist nur
+            auf der 433-MHz-Bestueckung vorhanden, auf 868 bleibt er frei.
+
+            R20 = 1k wie auf CUL61. Die 10k aus dem CUL60-Schaltplan sind nicht
+            gesichert: das C6-Datenblatt (Tabelle 5-4) nennt den internen
+            Pull-up nur typisch mit 45k, ohne Mindestwert, und unter 30k liegt
+            der Teiler mit 10k ueber VIL max (0,25 x VDD).
+
+            Die Firmware liest den Pin einmal beim Start mit internem Pull-up
+            und schaltet Pull-up und Eingang danach ab. Low heisst 433 MHz:
+            der Werksreset (leeres EEPROM oder `e`) setzt FREQ2..0 in
+            EE_CC1100_CFG auf 10:B0:71 (433,92 MHz), `V` meldet CUL433, und
+            fastrf (`f`) laeuft auf 433,92 MHz. Die PA-Tabelle bleibt wie in
+            a-culfw die 868er.
+
+            IO4 ist der Strapping-Pin MTMS. Er bestimmt nur die Abtastflanke
+            des SDIO-Slave (C6-TRM 9.2.5), den CULFW32 nicht nutzt.
+
+            Nur einen sonst freien Pin eintragen: die Firmware prueft nicht,
+            ob CC1101, W5500, LED, UART0 oder EEPROM ihn belegen.
+
+endmenu

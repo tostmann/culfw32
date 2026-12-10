@@ -95,7 +95,9 @@ constexpr uint8_t BIDCOS_FLAG_RPTED  = 0x40; // Kopie eines Repeaters
 constexpr uint8_t BIDCOS_FLAG_BIDI   = 0x20; // Absender erwartet Quittung
 constexpr uint8_t BIDCOS_FLAG_WKMEUP = 0x02; // Weckrahmen: Absender ist wach und hoert zu
 constexpr uint8_t BIDCOS_FLAG_WKUP   = 0x01; // in der Quittung: Empfaenger bleibt wach
+constexpr uint8_t BIDCOS_FLAG_RPTEN  = 0x80; // Repeater darf den Rahmen wiederholen
 constexpr uint8_t BIDCOS_TYPE_ACK  = 0x02;
+constexpr uint8_t BIDCOS_TYPE_HAVE_DATA = 0x12; // "Daten fuer dich, bleib wach"
 
 // RSSI im Format des Moduls: Betrag in dBm, FHEM rechnet `0 - hex()`
 // (00_HMUARTLGW.pm). Bis 0.2.2 ging das rohe CC1101-Byte hinaus: 0x41 wurde
@@ -1008,6 +1010,7 @@ HmuFrame HmuartlgwFrontend::handle_app_send_(const HmuFrame& req, Transport* leg
         std::memcpy(job_.msg, f.data, static_cast<size_t>(f.len) + 1u);
         job_.t_start      = static_cast<uint32_t>(esp_timer_get_time());
         job_.resend_at_us = 0;
+        job_.sent_at_us   = 0;
         xSemaphoreGive(job_mtx_);
         xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
         out.payload.clear();                 // Antwort kommt spaeter
@@ -1238,6 +1241,12 @@ void HmuartlgwFrontend::send_task_loop_() {
                     return Tx::Stop;
                 }
                 last_start = f.sent_at_us ? f.sent_at_us : now_us();
+                // Fuer note_wake_acked_() und die Antwortpruefung in
+                // on_asksin_rx_(): eine Quittung ab hier kann die Antwort auf
+                // diese Sendung sein, vorher keine (Review 0229 M2).
+                xSemaphoreTake(job_mtx_, portMAX_DELAY);
+                if (job_.active && job_.gen == gen) job_.sent_at_us = last_start | 1u;
+                xSemaphoreGive(job_mtx_);
                 return Tx::Sent;
             }
         };
@@ -1364,6 +1373,93 @@ void HmuartlgwFrontend::note_ack_sent_(const uint8_t* id, uint32_t sent_at_us) {
     if (wake && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
 }
 
+void HmuartlgwFrontend::note_wake_sent_(const uint8_t* id, uint8_t cnt, const uint8_t* own,
+                                        uint32_t sent_at_us) {
+    if (!job_mtx_) return;
+    xSemaphoreTake(job_mtx_, portMAX_DELAY);
+    // Laenger als das Halten aus note_ack_pending_, das deshalb ersetzt wird.
+    hold_set_(id, sent_at_us + kWakeAckWaitUs);
+    wake_.active      = true;
+    wake_.acked       = false;
+    wake_.acked_at_us = 0;
+    std::memcpy(wake_.id, id, 3);
+    std::memcpy(wake_.own, own, 3);
+    wake_.cnt        = cnt;
+    wake_.sent_at_us = sent_at_us;
+    xSemaphoreGive(job_mtx_);
+}
+
+void HmuartlgwFrontend::note_wake_dropped_(const uint8_t* id) {
+    if (!job_mtx_) return;
+    bool wake = false;
+    xSemaphoreTake(job_mtx_, portMAX_DELAY);
+    // Ohne A112 wie bis 0.2.28: ein Auftrag an das Geraet geht ohne Warten
+    // hinaus. Anders als nach einer verworfenen Quittung wiederholt das
+    // Geraet seinen Weckrahmen nicht, Halten brachte also nichts.
+    if (hold_left_(id)) wake = true;
+    hold_clear_(id);
+    xSemaphoreGive(job_mtx_);
+    if (wake && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
+}
+
+bool HmuartlgwFrontend::wake_ack_match_(const uint8_t* m, uint32_t start_us) const {
+    if (!wake_.active || m[3] != BIDCOS_TYPE_ACK || m[1] != wake_.cnt) return false;
+    if (std::memcmp(m + 4, wake_.id, 3) != 0 || std::memcmp(m + 7, wake_.own, 3) != 0) return false;
+    const int32_t d = static_cast<int32_t>(start_us - wake_.sent_at_us);
+    return d > 0 && static_cast<uint32_t>(d) <= kWakeAckMatchUs;
+}
+
+bool HmuartlgwFrontend::note_wake_acked_(const uint8_t* m, uint32_t ack_start_us) {
+    if (!job_mtx_ || m[3] != BIDCOS_TYPE_ACK) return false;   // die meisten Rahmen ohne Sperre
+    bool match = false;
+    bool wake  = false;
+    xSemaphoreTake(job_mtx_, portMAX_DELAY);
+    // Ein A112 ohne Quittung verfaellt, sobald eine Quittung nach dem Fenster
+    // kommt; sonst passte nach n x 71,6 min (32-Bit-Zeit) wieder eine hinein
+    // (Review 0229 N3).
+    if (wake_.active) {
+        const int32_t age = static_cast<int32_t>(ack_start_us - wake_.sent_at_us);
+        if (age > 0 && static_cast<uint32_t>(age) > kWakeAckMatchUs) wake_.active = false;
+    }
+    // Traegt der Auftrag an das Geraet den Zaehler des Weckrahmens und ist er
+    // seit dem A112 gesendet worden (das Halten lief ab, weil die Quittung aufs
+    // A112 fehlte, gemessen 10.12.), ist eine Quittung ab dieser Sendung seine
+    // Antwort und keine verspaetete aufs A112.
+    const bool job_answer = job_.active && job_.sent_at_us && job_.cnt == wake_.cnt &&
+        std::memcmp(job_.dst, wake_.id, 3) == 0 &&
+        static_cast<int32_t>(job_.sent_at_us - wake_.sent_at_us) > 0 &&
+        static_cast<int32_t>(ack_start_us - job_.sent_at_us) > 0;
+    if (!job_answer && wake_ack_match_(m, ack_start_us)) {
+        if (wake_.acked) {
+            // Schon freigegeben: nur die Repeater-Kopie dieser Quittung gehoert
+            // noch zu ihr. Jede andere Quittung mit diesem Zaehler kann die
+            // Antwort auf den Auftrag sein, falls er denselben Zaehler traegt
+            // (FHEM zaehlt weiter, ein anderer Host vielleicht nicht).
+            const int32_t d = static_cast<int32_t>(ack_start_us - wake_.acked_at_us);
+            match = (m[2] & BIDCOS_FLAG_RPTED) && d > 0 && static_cast<uint32_t>(d) <= kCopyWindowUs;
+        } else {
+            match = true;
+            wake_.acked       = true;
+            wake_.acked_at_us = ack_start_us;
+            if (hold_left_(wake_.id)) wake = true;
+            hold_clear_(wake_.id);
+            if (job_.active && std::memcmp(job_.dst, wake_.id, 3) == 0) {
+                // Wie tsculfw: der Auftrag beginnt kResendAfterAckUs nach dem
+                // Start der Quittung (im Mitschnitt 124 ms). Bei einer reinen
+                // Repeater-Kopie gilt der zurueckgerechnete Start des Originals,
+                // wie in auto_ack_().
+                const uint32_t ref = (m[2] & BIDCOS_FLAG_RPTED)
+                                         ? ack_start_us - kRepeaterDelayUs : ack_start_us;
+                job_.resend_at_us = (ref + kResendAfterAckUs) | 1u;
+                wake = true;
+            }
+        }
+    }
+    xSemaphoreGive(job_mtx_);
+    if (wake && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
+    return match;
+}
+
 bool HmuartlgwFrontend::claim_radio_() {
     if (!services_.rf_manager) return false;
     auto active = services_.rf_manager->active_protocol_on(0);
@@ -1472,7 +1568,7 @@ void HmuartlgwFrontend::auto_ack_(const AskSinFrame& af, uint32_t air_start_us) 
     // ist nicht gemessen.
     if (af.len < 9 || !services_.rf_manager || !peer_mtx_) return;
     const uint8_t* m = af.data;
-    if (!(m[2] & BIDCOS_FLAG_BIDI)) return;
+    if (!(m[2] & BIDCOS_FLAG_BIDI)) return;     // Weckrahmen ohne Quittungswunsch: wake_reply_()
     const uint8_t type = m[3];
     if (type == BIDCOS_TYPE_ACK || type == 0x03 || type == 0x3F) return;
 
@@ -1652,6 +1748,108 @@ void HmuartlgwFrontend::auto_ack_(const AskSinFrame& af, uint32_t air_start_us) 
     else              note_ack_dropped_(m + 4);
 }
 
+void HmuartlgwFrontend::wake_reply_(const AskSinFrame& af, uint32_t air_start_us) {
+    // Nur auf einen Weckrahmen ohne Quittungswunsch, an alle oder an die eigene
+    // HMID, von einem Peer mit gesetztem Wakeup-Byte. Das Byte (ADD_PEER,
+    // 00_HMUARTLGW.pm Rev. 25203, 766) ist FHEMs io{flgs} & 0x02, laut
+    // 10_CUL_HM.pm Rev. 26934, 1538 f. "data pending - autosend wakeup and
+    // lazyConfig if device send data"; FHEM setzt es nur fuer Weck- und
+    // Lazy-Config-Geraete und nur, solange Befehle warten (1566, 1584 ff.).
+    // Ueber einen CUL sendet FHEM sein A112 selbst (3803 ff.: Flag & 0x22 ==
+    // 0x02), prueft dort aber das Ziel nicht. Die Zielbedingung ist eine eigene
+    // Einschraenkung: das Weck-Flag gilt dem Empfaenger, ein Rahmen an einen
+    // dritten Partner also nicht uns (nicht gemessen; was tsculfw tut, ist
+    // nicht bekannt; Review 0229 N1). Mit Quittungswunsch (Flag & 0x22 ==
+    // 0x22) traegt stattdessen die Quittung das Wach-Bit, siehe auto_ack_().
+    if (af.len < 9 || !services_.rf_manager || !peer_mtx_ || !job_mtx_) return;
+    const uint8_t* m = af.data;
+    if ((m[2] & (BIDCOS_FLAG_WKMEUP | BIDCOS_FLAG_BIDI)) != BIDCOS_FLAG_WKMEUP) return;
+    static constexpr uint8_t kAll[3] = {0x00, 0x00, 0x00};
+    // Repeater-Kopien wie in auto_ack_(): ein A112 je Original; wer nur die
+    // Kopie hoert, rechnet auf den Start des Originals zurueck.
+    const bool     copy       = (m[2] & BIDCOS_FLAG_RPTED) != 0;
+    const uint32_t key        = frame_key_(af);
+    const uint32_t orig_start = copy ? ((air_start_us - kRepeaterDelayUs) | 1u) : air_start_us;
+
+    uint8_t own[3];
+    bool    wakeup  = false;
+    bool    handled = false;
+    xSemaphoreTake(peer_mtx_, portMAX_DELAY);
+    std::memcpy(own, hmid_, 3);
+    if (std::memcmp(m + 7, kAll, 3) == 0 || std::memcmp(m + 7, own, 3) == 0) {
+        const int idx = peer_index_(m + 4);
+        wakeup = idx >= 0 && peers_[static_cast<size_t>(idx)].wakeup;
+    }
+    if (wakeup) {
+        handled = copy && ack_seen_copy_(key, air_start_us);
+        if (!handled) ack_seen_note_(key, orig_start);
+    }
+    xSemaphoreGive(peer_mtx_);
+    if (!wakeup) return;
+    if (handled) {
+        ESP_LOGD(TAG, "A112 %02X%02X%02X cnt %02X: repeater copy, original already handled",
+                 m[4], m[5], m[6], m[1]);
+        return;
+    }
+    // FHEM schickt den wartenden Befehl gleich nach dem Weckrahmen (im
+    // Nutzermitschnitt 52 bzw. 104 ms nach dessen Start). Bis das A112 gesendet
+    // ist, und danach bis zur Quittung des Geraets (note_wake_sent_), wartet er.
+    note_ack_pending_(m + 4, orig_start);
+
+    // Zeitpunkt und Frist wie die Quittung in auto_ack_(): Start des
+    // Weckrahmens + kAutoAckStartUs, spaetestens kAutoAckLateMs danach. tsculfw
+    // sendete das A112 im Mitschnitt 124 ms nach dem Weckrahmen.
+    auto now_us = [] { return static_cast<uint32_t>(esp_timer_get_time()); };
+    const uint32_t target = orig_start + kAutoAckStartUs;
+    if (const int32_t r = static_cast<int32_t>(target - now_us()); r > 30'000) {
+        vTaskDelay(static_cast<TickType_t>((r / 1000 - 20) / 10));   // 100 Hz, siehe auto_ack_()
+    }
+    const uint32_t age = (now_us() - orig_start) / 1000u;
+    if (age >= kAutoAckLateMs) {
+        ESP_LOGW(TAG, "A112 %02X%02X%02X cnt %02X skipped, %u ms late",
+                 m[4], m[5], m[6], m[1], static_cast<unsigned>(age));
+        note_wake_dropped_(m + 4);
+        return;
+    }
+    // Peer und Wakeup-Byte noch einmal lesen, wie in auto_ack_(): nimmt FHEM
+    // das Byte in der Wartezeit zurueck (nichts mehr zu senden), entfaellt das
+    // A112.
+    xSemaphoreTake(peer_mtx_, portMAX_DELAY);
+    const int idx_tx = peer_index_(m + 4);
+    wakeup = idx_tx >= 0 && peers_[static_cast<size_t>(idx_tx)].wakeup;
+    std::memcpy(own, hmid_, 3);
+    xSemaphoreGive(peer_mtx_);
+    if (!wakeup) {
+        ESP_LOGI(TAG, "A112 %02X%02X%02X cnt %02X dropped (peer removed or wakeup cleared)",
+                 m[4], m[5], m[6], m[1]);
+        note_wake_dropped_(m + 4);
+        return;
+    }
+    // `<cnt> A1 12 <eigene> <Geraet>` ohne Nutzlast, mit dem Zaehler des
+    // Weckrahmens und Flag A1 (RPTEN | BIDI | WKUP), wie tsculfw im Mitschnitt
+    // (FHEM nimmt ueber einen CUL den Zaehler + 1). Das Geraet quittiert mit
+    // demselben Zaehler (im Mitschnitt 128 ms nach dem A112), siehe
+    // note_wake_acked_().
+    AskSinTxFrame f{};
+    f.len = 0x09;
+    f.extra_preamble_ms = 0;            // 4 Byte wie die eQ-3-Sender
+    f.tx_at_us          = target | 1u;  // 0 hiesse "sofort"
+    f.tx_until_us       = (orig_start + kAutoAckLateMs * 1000u) | 1u;
+    const uint8_t frame[] = {0x09, m[1],
+                             static_cast<uint8_t>(BIDCOS_FLAG_RPTEN | BIDCOS_FLAG_BIDI | BIDCOS_FLAG_WKUP),
+                             BIDCOS_TYPE_HAVE_DATA, own[0], own[1], own[2], m[4], m[5], m[6]};
+    std::memcpy(f.data, frame, sizeof(frame));
+    const esp_err_t e = services_.rf_manager->tx(ProtocolId::AskSin, &f, sizeof(f),
+                                                 kAutoAckLateMs - age);
+    if (e == ESP_ERR_TIMEOUT && !f.sent_at_us) {
+        ESP_LOGI(TAG, "A112 %02X%02X%02X cnt %02X dropped (deadline)", m[4], m[5], m[6], m[1]);
+    } else if (e != ESP_OK) {
+        ESP_LOGW(TAG, "A112 %02X%02X%02X cnt %02X: %s", m[4], m[5], m[6], m[1], esp_err_to_name(e));
+    }
+    if (f.sent_at_us) note_wake_sent_(m + 4, m[1], own, f.sent_at_us);
+    else              note_wake_dropped_(m + 4);
+}
+
 void HmuartlgwFrontend::on_asksin_rx_(const RxEvent& ev) {
     auto* af = static_cast<const AskSinFrame*>(ev.payload);
     if (!af || af->len < 9) return;     // < flags+mtype+src+dst+...
@@ -1716,12 +1914,29 @@ void HmuartlgwFrontend::on_asksin_rx_(const RxEvent& ev) {
     // Der Auftraggeber bekommt sie genau einmal, als `04 03` unter dem Zaehler
     // seiner Anfrage -- als `05` dazu saehe FHEM sie doppelt. Die uebrigen
     // Verbindungen bekommen sie wie jeden Rahmen als `05`.
+    // Ohne Rahmenstart (sollte AskSin immer liefern) gilt die Lesezeit.
+    const uint32_t start = ev.air_start_us ? ev.air_start_us : ev.timestamp_us;
     Transport*         answer_to = nullptr;
     std::vector<uint8_t> bytes_answer;
+    bool               wake_acked = false;  // Quittung aufs eigene A112, auch ihre Kopie
     if (job_mtx_ && af->len >= 9) {
         const uint8_t* m = af->data;
+        // Die Quittung des Geraets auf unser A112 (wake_reply_) gibt den
+        // Auftrag an das Geraet frei. Eine Antwort auf den Auftrag ist sie
+        // nicht, auch falls dessen Zaehler zufaellig gleich ist (FHEM zaehlt ab
+        // dem des Weckrahmens weiter, +1 bzw. +16: 10_CUL_HM.pm Rev. 26934,
+        // 3771 und CUL_HM_SndCmd). Sie
+        // geht wie bei tsculfw als `05` an alle Verbindungen. FHEM beendet sein
+        // Warten auf die Antwort nur bei gleichem Zaehler (4406-4411) und
+        // sendet nichts, solange es wartet (ProcessCmdStack, 8138).
+        wake_acked = note_wake_acked_(m, start);
         xSemaphoreTake(job_mtx_, portMAX_DELAY);
-        if (job_.active && m[1] == job_.cnt &&
+        // Beantwortet sein kann nur ein schon gesendeter Auftrag. Ein gehaltener
+        // mit dem Zaehler des Weckrahmens bekam sonst die Repeater-Kopie des
+        // Weckrahmens oder eine Quittung auf ein A112, dessen wake_ ein zweites
+        // schon ueberschrieben hatte, als `04 03` (Review 0229 M2; FHEM zaehlt
+        // +1, dort trat es nicht auf).
+        if (!wake_acked && job_.active && job_.sent_at_us && m[1] == job_.cnt &&
             std::memcmp(m + 4, job_.dst, 3) == 0 && std::memcmp(m + 7, job_.src, 3) == 0) {
             job_.active = false;
             answer_to   = job_.owner;
@@ -1751,9 +1966,22 @@ void HmuartlgwFrontend::on_asksin_rx_(const RxEvent& ev) {
     // nach dem Rahmenstart raus (siehe auto_ack_), die Hosts bekommen den Rahmen
     // so ohne diese Wartezeit. FHEM sendet nach einem Rahmen mit
     // Quittungswunsch fruehestens 300 ms spaeter an dasselbe Geraet
-    // (00_HMUARTLGW.pm nextSend), die Quittung liegt davor.
-    // Ohne Rahmenstart (sollte AskSin immer liefern) gilt die Lesezeit.
-    auto_ack_(*af, ev.air_start_us ? ev.air_start_us : ev.timestamp_us);
+    // (00_HMUARTLGW.pm nextSend), die Quittung liegt davor. Dasselbe gilt fuer
+    // das A112 auf einen Weckrahmen ohne Quittungswunsch (wake_reply_); von
+    // beiden trifft hoechstens eines zu (Flag 0x20). Die Quittung aufs eigene
+    // A112 weckt nicht neu, auch mit Weck-Flag: sonst loeste eine Quittung
+    // `82 02` das naechste A112 aus, im 252-ms-Takt, solange das Wakeup-Byte
+    // steht (Review 0229 M1; laut 10_CUL_HM.pm 3765 weckt sich ein VD mit
+    // 8202). Eine Antwort auf den Auftrag mit Weck-Flag bekommt dagegen ihr
+    // A112 wie ein Weckrahmen: ueber einen CUL sendet FHEM es dort selbst
+    // (3803 ff., ohne Typ-Filter), ueber HMUARTLGW ueberlaesst es das dem Modul
+    // (Review 0229b M1). Die Quittung auf dieses A112 faengt wieder
+    // note_wake_acked_(), je Antwort also hoechstens ein A112. Nach dem
+    // letzten Befehl nimmt FHEM das Wakeup-Byte zurueck (CMDs_done,
+    // 8817-8859); kommt das vor dem Senden an, entfaellt das A112
+    // (wake_reply_ liest es neu).
+    auto_ack_(*af, start);
+    if (!wake_acked) wake_reply_(*af, start);
 }
 
 // ============================================================================

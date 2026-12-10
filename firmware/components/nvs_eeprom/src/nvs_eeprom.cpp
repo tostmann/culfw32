@@ -6,6 +6,7 @@
 #include "nvs_eeprom.hpp"
 #include "culfw_ee_addr.hpp"
 #include "culfw_ee_defaults.hpp"
+#include "fband.hpp"
 #include "m24c32.hpp"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -231,16 +232,15 @@ void factory_reset(NvsEeprom& ee) {
     // CC1100_CFG-Defaults ueber den Block-Pfad — ein Flush statt 41.
     ee.write_block(ee::CC1100_CFG, ee::CC1100_CFG_DEFAULTS);
 
-    // FIXME 433-SKU: a-culfw cc1100.c:329 patcht FREQ2/1/0 (Reg 0x0D..0x0F) auf
-    // 10:B0:71 (433.92 MHz) wenn MARK433_PIN low — das ist ein Hardware-
-    // Strapping-Pin, der nur auf der 433er-Hardware verbaut ist. CULFW32 v1
-    // hat nur 868 MHz BALUN; Pin existiert auf der jetzigen Hardware nicht.
-    // Bei 433-SKU-Spin: Kconfig `CULFW32_FBAND_DETECT_PIN` einfuehren,
-    // hier per gpio_get_level() lesen und FREQ-Bytes ueberschreiben:
-    //   ee.write_byte(ee::CC1100_CFG + 0x0D, 0x10);
-    //   ee.write_byte(ee::CC1100_CFG + 0x0E, 0xB0);
-    //   ee.write_byte(ee::CC1100_CFG + 0x0F, 0x71);
-    // Gleicher Patch dann fuer EE_FASTRF_CFG + 0x0D (a-culfw gleicher Block).
+    // a-culfw cc_factory_reset() (cc1100.c:329, MULTI_FREQ_DEVICE): auf der
+    // 433er-Hardware (MARK433 low, hier R20 an CONFIG_CULFW32_FBAND433_PIN)
+    // FREQ2/1/0 auf 10:B0:71 = 433,92 MHz. a-culfw patcht dort zusaetzlich
+    // EE_FASTRF_CFG; CULFW32 laedt fastrf aus dem Flash und setzt die
+    // Frequenz beim Start von fastrf. Die PA-Tabelle bleibt wie in a-culfw
+    // die 868er.
+    if (fband::board_is_433()) {
+        ee.write_block(static_cast<uint16_t>(ee::CC1100_CFG + 0x0D), fband::kFreq433);
+    }
 
     // Skalare Defaults byte-genau a-culfw `eeprom_factory_reset()`.
     ee.write_byte(ee::RF_ROUTER_ID,     0);
