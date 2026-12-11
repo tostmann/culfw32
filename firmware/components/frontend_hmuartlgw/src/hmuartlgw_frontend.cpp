@@ -1302,10 +1302,12 @@ void HmuartlgwFrontend::hold_set_(const uint8_t* id, uint32_t until_us) {
     };
     if (slot) {
         // Eine laengere, noch gueltige Haltezeit (nach Verwerfen) bleibt gegen
-        // eine kuerzere.
+        // eine kuerzere. Auf den naechsten Teil wird nicht mehr gewartet: das
+        // Geraet hat gesendet, das Halten gilt jetzt dieser Sendung.
         if (stale(*slot) || static_cast<int32_t>(until_us - slot->until_us) > 0) {
             slot->until_us = until_us;
         }
+        slot->part = false;
         return;
     }
     for (auto& h : holds_) {                         // frei oder abgelaufen
@@ -1318,8 +1320,17 @@ void HmuartlgwFrontend::hold_set_(const uint8_t* id, uint32_t until_us) {
         }
     }
     slot->used = true;
+    slot->part = false;
     std::memcpy(slot->id, id, 3);
     slot->until_us = until_us;
+}
+
+void HmuartlgwFrontend::hold_put_(const uint8_t* id, uint32_t until_us, bool part) {
+    hold_clear_(id);
+    hold_set_(id, until_us);
+    for (auto& h : holds_) {
+        if (h.used && std::memcmp(h.id, id, 3) == 0) h.part = part;
+    }
 }
 
 void HmuartlgwFrontend::hold_clear_(const uint8_t* id) {
@@ -1359,15 +1370,46 @@ void HmuartlgwFrontend::note_ack_dropped_(const uint8_t* id) {
     xSemaphoreGive(job_mtx_);
 }
 
-void HmuartlgwFrontend::note_ack_sent_(const uint8_t* id, uint32_t sent_at_us) {
+void HmuartlgwFrontend::note_ack_sent_(const uint8_t* id, uint32_t sent_at_us, bool part) {
     if (!job_mtx_) return;
     bool wake = false;
     xSemaphoreTake(job_mtx_, portMAX_DELAY);
     if (hold_left_(id)) wake = true;
-    hold_clear_(id);
-    if (job_.active && std::memcmp(job_.dst, id, 3) == 0) {
-        job_.resend_at_us = (sent_at_us + kResendAfterAckUs) | 1u;
+    if (part) {
+        // Teil einer mehrteiligen Antwort: der naechste Teil folgt gleich.
+        // Keine Zusatzsendung in seinen Platz, sondern bis zu ihm halten (siehe
+        // SendJob); den schon gesendeten Auftrag holt note_part_end_() nach.
+        hold_put_(id, sent_at_us + kPartWaitUs, true);
+    } else {
+        hold_clear_(id);
+        if (job_.active && std::memcmp(job_.dst, id, 3) == 0) {
+            job_.resend_at_us = (sent_at_us + kResendAfterAckUs) | 1u;
+            wake = true;
+        }
+    }
+    xSemaphoreGive(job_mtx_);
+    if (wake && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
+}
+
+void HmuartlgwFrontend::note_part_end_(const uint8_t* id, uint32_t orig_start_us) {
+    if (!job_mtx_) return;
+    bool wake = false;
+    xSemaphoreTake(job_mtx_, portMAX_DELAY);
+    for (auto& h : holds_) {
+        if (!h.used || !h.part || std::memcmp(h.id, id, 3) != 0) continue;
+        if (!hold_left_(id)) break;                 // abgelaufen (und geraeumt)
+        // Wie tsculfw nach dem letzten Teil: kResendAfterAckUs nach dessen
+        // Start, auch wenn das vor dem bisherigen Ende des Haltens liegt.
+        const uint32_t at = (orig_start_us + kResendAfterAckUs) | 1u;
+        h.until_us = at;
+        h.part     = false;
+        // Ein schon gesendeter Auftrag kam in die Antwort hinein und blieb
+        // unbeantwortet: noch einmal senden, wie nach einer Quittung.
+        if (job_.active && job_.sent_at_us && std::memcmp(job_.dst, id, 3) == 0) {
+            job_.resend_at_us = at;
+        }
         wake = true;
+        break;
     }
     xSemaphoreGive(job_mtx_);
     if (wake && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
@@ -1743,8 +1785,14 @@ void HmuartlgwFrontend::auto_ack_(const AskSinFrame& af, uint32_t air_start_us) 
     // Laeuft ein Auftrag an dieses Geraet, hat es ihn waehrend seines eigenen
     // Rahmens nicht gehoert: nach der Quittung noch einmal senden. Ohne
     // Quittung wiederholt es seinen Rahmen; bis dahin Auftraege an es halten
-    // (siehe SendJob).
-    if (f.sent_at_us) note_ack_sent_(m + 4, f.sent_at_us);
+    // (siehe SendJob). Nach einem Teil einer mehrteiligen Antwort (Typ 10,
+    // Untertyp 01 Peerliste, 02/03 Registerliste) bis zum naechsten Teil halten.
+    // 04/05 (ParamChange, sendet ein Geraet nach einer Aenderung am Geraet)
+    // ist laut FHEM ebenfalls mehrteilig (10_CUL_HM.pm Rev. 26934, 4263-4265,
+    // dort traegt auch der Schlussrahmen A0), bewusst nicht: kein Mitschnitt
+    // (Review 0230 N3); dort gilt die Zusatzsendung wie bis 0.2.29.
+    const bool part = type == 0x10 && af.len >= 10 && m[10] >= 0x01 && m[10] <= 0x03;
+    if (f.sent_at_us) note_ack_sent_(m + 4, f.sent_at_us, part);
     else              note_ack_dropped_(m + 4);
 }
 
@@ -1951,6 +1999,23 @@ void HmuartlgwFrontend::on_asksin_rx_(const RxEvent& ev) {
         }
         xSemaphoreGive(job_mtx_);
         if (answer_to && send_task_) xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
+        // Ein Rahmen des Geraets ohne Quittungswunsch an den Stick beendet das
+        // Warten auf den naechsten Teil einer mehrteiligen Antwort (in der Regel
+        // ist er ihr letzter Teil). Rahmen an Dritte oder an alle, etwa Quittungen
+        // an verknuepfte Partner, gehoeren nicht zur Antwort: das Warten bleibt,
+        // laengstens bis kPartWaitUs nach der Quittung (Review 0230 N1). Ausnahme:
+        // einen Weckrahmen an alle von einem Peer mit Wakeup-Byte beantwortet
+        // wake_reply_() mit eigenem Halten. Bei einer Repeater-Kopie gilt der
+        // zurueckgerechnete Start des Originals, wie in auto_ack_().
+        if (!(m[2] & BIDCOS_FLAG_BIDI) && peer_mtx_) {
+            uint8_t own[3];
+            xSemaphoreTake(peer_mtx_, portMAX_DELAY);
+            std::memcpy(own, hmid_, 3);
+            xSemaphoreGive(peer_mtx_);
+            if (std::memcmp(m + 7, own, 3) == 0) {
+                note_part_end_(m + 4, (m[2] & BIDCOS_FLAG_RPTED) ? ((start - kRepeaterDelayUs) | 1u) : start);
+            }
+        }
     }
 
     for (auto& [sp, mode] : snapshot) {
@@ -1965,8 +2030,10 @@ void HmuartlgwFrontend::on_asksin_rx_(const RxEvent& ev) {
     // Erst danach quittieren: die Quittung darf ohnehin erst kAutoAckStartUs
     // nach dem Rahmenstart raus (siehe auto_ack_), die Hosts bekommen den Rahmen
     // so ohne diese Wartezeit. FHEM sendet nach einem Rahmen mit
-    // Quittungswunsch fruehestens 300 ms spaeter an dasselbe Geraet
-    // (00_HMUARTLGW.pm nextSend), die Quittung liegt davor. Dasselbe gilt fuer
+    // Quittungswunsch erst ab nextSend an dasselbe Geraet (00_HMUARTLGW.pm
+    // Rev. 25203, 1454-1467: 0,3 s nach dem Empfang abzueglich Roundtrip, bei
+    // einer Repeater-Kopie 44 ms weniger; am 11.12. ging die Anfrage 224 ms
+    // nach dem Rahmenstart auf die Luft), die Quittung liegt davor. Dasselbe gilt fuer
     // das A112 auf einen Weckrahmen ohne Quittungswunsch (wake_reply_); von
     // beiden trifft hoechstens eines zu (Flag 0x20). Die Quittung aufs eigene
     // A112 weckt nicht neu, auch mit Weck-Flag: sonst loeste eine Quittung

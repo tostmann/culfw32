@@ -155,8 +155,13 @@ private:
     // (10_CUL_HM.pm CUL_HM_SndCmd). Traegt FHEMs naechste Anfrage den Zaehler
     // von Teil 2 und kommt vor ihm, gilt Teil 2 als Antwort und die echte
     // Antwort kommt als `05` -- jeder Rahmen erreicht FHEM trotzdem genau
-    // einmal. FHEM sendet nach einem Rahmen mit Quittungswunsch erst 300 ms
-    // spaeter an dasselbe Geraet (nextSend), Teil 2 lag am 01.11. davor.
+    // einmal. FHEM sendet nach einem Rahmen mit Quittungswunsch erst ab
+    // nextSend wieder an dasselbe Geraet (00_HMUARTLGW.pm Rev. 25203,
+    // 1454-1467: 0,3 s nach dem Empfang abzueglich Roundtrip, bei einer
+    // Repeater-Kopie 44 ms weniger; ein frueherer Wert eines anderen IO bleibt
+    // stehen), Teil 2 lag am 01.11. davor, am 11.12. ging die naechste Anfrage
+    // 224 ms nach dem Start von Teil 1 auf die Luft. Der Stick haelt sie
+    // seither bis nach dem letzten Teil (Absatz zu mehrteiligen Antworten unten).
     //
     // Sendet das Ziel selbst, waehrend der Auftrag laeuft (es wiederholt einen
     // Rahmen, dessen Quittung es nicht bekam), hoert es nicht auf den Auftrag:
@@ -175,14 +180,42 @@ private:
     // (T+472/732/992) ins Leere, die Wiederholung des Melders erst T+1084
     // quittiert, danach kein Versuch mehr -- "1 CMDs_pending".
     //
+    // Mehrteilige Antworten (Typ 10, Untertyp 01/02/03: Peerliste und
+    // Registerlisten): jeder Teil ausser dem letzten traegt den Quittungswunsch,
+    // und den naechsten Teil sendet das Geraet kurz nach unserer Quittung. Nach der
+    // Quittung eines solchen Teils gibt es deshalb keine Zusatzsendung; Auftraege
+    // an das Geraet werden bis zu seinem naechsten Rahmen an den Stick gehalten,
+    // laengstens kPartWaitUs ab dem Start der Quittung. Ist dieser Rahmen wieder
+    // ein solcher Teil, gilt das Halten wie oben bis zu seiner Quittung und danach
+    // von neuem; ein anderer Rahmen mit Quittungswunsch beendet das Warten mit
+    // seiner Quittung (Zusatzsendung wie oben). Ohne Quittungswunsch (der letzte
+    // Teil) gehen Auftraege kResendAfterAckUs nach seinem Start hinaus, ein schon
+    // gesendeter als Zusatzsendung. Rahmen des Geraets an Dritte oder an alle
+    // aendern nichts (Review 0230 N1), ausser einem Weckrahmen an alle von einem
+    // Peer mit Wakeup-Byte (Halten aus wake_reply_()). Kommt bis kPartWaitUs kein
+    // Rahmen, geht ein gehaltener Auftrag (auch eine offene Wiederholung) hinaus;
+    // ein schon dreimal gesendeter endet ohne Zusatzsendung mit `04 04`, CUL_HM
+    // wiederholt dann je nach msgRepeat (10_CUL_HM.pm Rev. 26934, Z. 8556; Review
+    // 0230 N2: Geraet mit Quittungswunsch auch am letzten Teil oder verlorener
+    // Schlussteil). Untertyp 04/05 (ParamChange) siehe auto_ack_().
+    // Anlass: Nutzermitschnitt 11.12.2026
+    // (HM-CC-RT-DN, getConfig, CUL32 als IO, tsculfw mithoerend): die
+    // Peerlisten-Anfrage ging 104 ms nach unserer Quittung auf Teil 1 der
+    // List0 hinaus, der Thermostat wiederholte Teil 1 statt Teil 2 zu senden,
+    // die Zusatzsendung 128 ms nach der zweiten Quittung lag auf dem Platz von
+    // Teil 2, und Teil 2 kam nie. tsculfw sendet die naechste Anfrage erst 124 ms
+    // nach dem letzten Teil (im selben Mitschnitt).
+    //
     // Ebenso gehalten wird nach einem Weckrahmen oder einer Auftragsantwort mit
     // Weck-Flag (Review 0229b M1), auf die wake_reply_() mit A112 antwortet: vom
     // Empfang des Rahmens bis zur Quittung des Geraets auf das A112, laengstens
     // kWakeAckWaitUs nach dessen Start. Diese Quittung gibt den Auftrag frei;
     // ist er da schon angenommen, beginnt er kResendAfterAckUs nach ihr (auch
     // der erste Versuch). Ein Auftrag, der erst nach der Quittung ankommt, geht
-    // sofort hinaus wie nach der Selbstquittung (note_ack_sent_; FHEM schickt
-    // ihn direkt nach dem Weckrahmen, Review 0229 N2). Entfaellt das A112, geht
+    // sofort hinaus wie nach der Selbstquittung auf einen gewoehnlichen Rahmen
+    // (note_ack_sent_; nach einem Teil einer mehrteiligen Antwort wird er
+    // gehalten, siehe oben; FHEM schickt ihn direkt nach dem Weckrahmen,
+    // Review 0229 N2). Entfaellt das A112, geht
     // der Auftrag sofort hinaus. Das Halten setzt wake_reply_() erst, nachdem
     // der Rahmen an die Hosts ging; ein Auftrag, der in dieser Zeit ankommt,
     // geht ungehalten hinaus (Review 0229-release N5, nicht beobachtet).
@@ -231,6 +264,16 @@ private:
     // Halten, solange eine Quittung aussteht: bis zu deren Frist kAutoAckLateMs
     // (200 ms ab Rahmenstart) plus 50 ms Reserve (static_assert bei kAutoAckLateMs).
     static constexpr uint32_t kHoldPendingUs    = 250'000;
+    // Halten nach der Quittung auf einen Teil einer mehrteiligen Antwort, bis
+    // der naechste Rahmen des Geraets an den Stick kommt (siehe SendJob). Der HM-CC-RT-DN
+    // sendete den naechsten Teil im Nutzermitschnitt vom 11.12.2026 132..136 ms
+    // nach dem Start unserer Quittung, ebenso die Wiederholung eines Teils
+    // (256 ms nach dessen Start). Sendet ein Geraet auch den letzten Teil mit
+    // Quittungswunsch, geht ein Auftrag, der bei der Quittung schon wartet,
+    // kPartWaitUs statt kResendAfterAckUs nach ihr hinaus, einer, der danach
+    // ankommt, ebenfalls erst dann statt sofort (Review 0230 N5); zu einem
+    // schon gesendeten siehe SendJob.
+    static constexpr uint32_t kPartWaitUs       = 300'000;
     SendJob           job_{};
     SemaphoreHandle_t job_mtx_   = nullptr;   // Reihenfolge: mtx_ -> job_mtx_
     void*             send_task_ = nullptr;
@@ -238,27 +281,40 @@ private:
     // Geraets, sonst ein freier, sonst der zuerst ablaufende.
     struct Hold {
         bool     used = false;
+        // Gehalten bis zum naechsten Rahmen des Geraets an den Stick (Teil
+        // einer mehrteiligen Antwort quittiert), siehe note_part_end_().
+        bool     part = false;
         uint8_t  id[3]{};
         uint32_t until_us = 0;      // esp_timer, untere 32 Bit
     };
     static constexpr size_t kHolds = 4;
     Hold              holds_[kHolds]{};
-    // Alle drei: job_mtx_ MUSS gehalten sein. hold_left_ gibt die Restzeit in
+    // Alle: job_mtx_ MUSS gehalten sein. hold_left_ gibt die Restzeit in
     // µs (0 = nicht halten) und raeumt abgelaufene Plaetze; eine Restzeit ueber
     // kHoldAfterDropUs gilt als Ueberlauf des 32-Bit-Zaehlers und wird
     // ebenfalls geraeumt (Review 0210 D1: nach 35,8 min kippte die Differenz).
+    // hold_set_ behaelt eine laengere gueltige Haltezeit und nimmt das Warten
+    // auf den naechsten Teil zurueck (das Geraet hat inzwischen gesendet);
+    // hold_put_ setzt die Haltezeit genau so, auch kuerzer.
     void        hold_set_(const uint8_t* id, uint32_t until_us);
+    void        hold_put_(const uint8_t* id, uint32_t until_us, bool part);
     void        hold_clear_(const uint8_t* id);
     uint32_t    hold_left_(const uint8_t* id);
+    static_assert(kPartWaitUs <= kHoldAfterDropUs, "hold_left_ raeumte das Halten sonst als Ueberlauf");
     static void send_task_trampoline_(void* arg);
     void        send_task_loop_();
     // Auftrag gen mit `04 <ack...>` abschliessen, falls er noch offen ist.
     void        finish_job_(uint32_t gen, std::initializer_list<uint8_t> ack);
     // Aus auto_ack_(): Quittung an id steht aus (Rahmenstart air_start_us),
-    // entfallen bzw. gesendet (Start sent_at_us).
+    // entfallen bzw. gesendet (Start sent_at_us). part: der quittierte Rahmen
+    // ist ein Teil einer mehrteiligen Antwort (siehe SendJob).
     void        note_ack_pending_(const uint8_t* id, uint32_t air_start_us);
     void        note_ack_dropped_(const uint8_t* id);
-    void        note_ack_sent_(const uint8_t* id, uint32_t sent_at_us);
+    void        note_ack_sent_(const uint8_t* id, uint32_t sent_at_us, bool part);
+    // Aus on_asksin_rx_(): Rahmen ohne Quittungswunsch von id an den Stick (Start des
+    // Originals orig_start_us). Wartet ein Auftrag an id auf den naechsten Teil,
+    // geht er kResendAfterAckUs nach diesem Start hinaus.
+    void        note_part_end_(const uint8_t* id, uint32_t orig_start_us);
     // Aus wake_reply_(): A112 an id (Zaehler cnt, Absender own) gesendet (Start
     // sent_at_us) bzw. entfallen. Aus on_asksin_rx_(): ist Rahmen m (Start
     // ack_start_us) die Quittung des Geraets auf das offene A112, gibt

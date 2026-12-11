@@ -15,6 +15,8 @@ document.querySelectorAll('.tab').forEach(t => {
     if (t.dataset.tab === 'terminal' && !termWS) termConnect();
     // wM-Bus-Tab: eigene tty-Verbindung, bleibt danach offen (Protokoll laeuft weiter)
     if (t.dataset.tab === 'wmbus') { wmbOpen(); wmbQuery(); wmbRender(); }
+    // Protokolltabelle: hinter anderen Reitern nur vorgemerkt, siehe scheduleProtoTable()
+    if (t.dataset.tab === 'stats' && protoTableDirty) renderProtoTable();
   });
 });
 
@@ -211,10 +213,8 @@ function updateValue(key, value) {
   if (key === 'sys.temp')              updateChipTemp('now', value);
   if (key === 'sys.temp_min')          updateChipTemp('min', value);
   if (key === 'sys.temp_max')          updateChipTemp('max', value);
-  if (key.startsWith('stats.') && key.indexOf('.', 6) > 0) {
-    // Per-Protocol Update — Tabelle neu rendern (lazy: erst wenn Tab sichtbar
-    // oder zumindest Element existiert; renderProtoTable ist guarded).
-    renderProtoTable();
+  if (key.startsWith('stats.') && PROTOS.includes(key.slice(6, key.indexOf('.', 6)))) {
+    scheduleProtoTable();
   }
   // ============ Firmware-Karte ============
   if (key === 'fw.version' || key === 'ota' || key.startsWith('ota.')) renderOta();
@@ -340,10 +340,27 @@ function formatBytes(b) {
 // Per-Protocol Counter-Tabelle. Eine Zeile pro Protocol mit Zellen aus
 // stats.<proto>.rx_msgs etc.
 const PROTOS = ['moritz','asksin','slowrf','native','fastrf','wmbus'];
+// Der Stick schickt alle 5 s jeden Readonly-Wert als eigene Nachricht (0.2.29:
+// 142 je Runde, davon 104 stats.<x>.<y>, 62 davon fuer diese Tabelle). Bis
+// 0.2.29 baute jeder der 104 die ganze Tabelle per innerHTML neu, auch hinter
+// einem anderen Reiter (Nutzerbericht 11.12.2026: Firefox 115 ESR wuchs mit
+// offener Config-Seite um 1,2 GB in 1,5 h). Jetzt nur bei sichtbarem
+// Stats-Reiter, einmal je Push-Runde (die Nachrichten einer Runde kommen in
+// wenigen ms) und nur, wenn sich der Inhalt geaendert hat.
+let protoTableDirty = true;
+let protoTableTimer = null;
+let protoTableHTML  = null;
+function scheduleProtoTable() {
+  protoTableDirty = true;
+  const panel = $('tab-stats');
+  if (protoTableTimer || !panel || !panel.classList.contains('active')) return;
+  protoTableTimer = setTimeout(() => { protoTableTimer = null; renderProtoTable(); }, 200);
+}
 function renderProtoTable() {
   const tbody = $('st-proto-tbody');
   if (!tbody) return;
-  tbody.innerHTML = '';
+  protoTableDirty = false;
+  let html = '';
   const get = key => {
     const it = cfgItems.find(i => i.key === key);
     return it ? it.value : null;
@@ -360,12 +377,10 @@ function renderProtoTable() {
     const rssi    = get(`stats.${p}.last_rssi`) || 'n/a';
     const ago     = get(`stats.${p}.last_rx_ago`) || 'n/a';
 
-    const tr = document.createElement('tr');
     const empty = (rxMsgs === '0' && txMsgs === '0' &&
                    rxErr === '0' && txErr === '0');
-    if (empty) tr.classList.add('empty');
 
-    tr.innerHTML = `
+    html += `<tr${empty ? ' class="empty"' : ''}>
       <td>${p}</td>
       <td>${rxMsgs}</td>
       <td>${rxBytes}</td>
@@ -379,9 +394,11 @@ function renderProtoTable() {
       </td>
       <td class="${rssiClass(rssi)}">${rssi}${rssi !== 'n/a' ? ' dBm' : ''}</td>
       <td class="${agoClass(ago)}">${formatAgo(ago)}</td>
-    `;
-    tbody.appendChild(tr);
+    </tr>`;
   });
+  if (html === protoTableHTML) return;
+  protoTableHTML = html;
+  tbody.innerHTML = html;
 }
 function errorBar(err, total) {
   const e = parseInt(err, 10), t = parseInt(total, 10);
@@ -443,7 +460,7 @@ function renderStatus() {
     const v = find(k);
     if (v !== undefined) updateValue(k, v);
   });
-  renderProtoTable();
+  scheduleProtoTable();
   renderOta();
   wmbRenderStatus(false);
 }

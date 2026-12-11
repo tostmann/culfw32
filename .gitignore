@@ -66,6 +66,7 @@ test/wmbus_wmbusmeters_2026-11-07/
 test/wmbus_cmode_2026-11-08/
 test/wmbus_webui_2026-11-20/
 test/hmu_a112_2026-12-10/
+test/hmu_multipart_2026-12-11/
 
 # Product photos, stored locally — not part of the firmware sources
 /pics/
