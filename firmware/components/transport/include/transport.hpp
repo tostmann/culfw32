@@ -42,6 +42,10 @@ public:
     // Rueckstand aus, statt ihren Puffer weiter zu fuellen.
     virtual size_t tx_backlog() const { return 0; }
 
+    // Groesse, bis zu der sich das Sammeln der Zeilen einer langen Ausgabe zu
+    // einem write() lohnt (LineBatch). 0 (Default): jede Zeile einzeln.
+    virtual size_t batch_bytes() const { return 0; }
+
     // true: Antworten auf Anfragen dieses Clients, die der Task schreibt, der
     // sie gerade empfangen hat, warten auf Abfluss statt im Puffer zu landen
     // (TcpClientTransport: sein Pool-Worker, WebSocketTransport: der httpd-Task

@@ -64,6 +64,13 @@ CONFIG_LWIP_UDP_RECVMBOX_SIZE=32
 # (RECV_BUFSIZE_DEFAULT = INT_MAX).
 CONFIG_LWIP_SO_RCVBUF=y
 
+# SO_LINGER, so that TxQueue can reset a client it disconnects while memory is
+# short. After an orderly close lwIP keeps the unacknowledged data
+# through all retransmissions (TCP_MAXRTX = 12): three clients whose host had
+# vanished still held 41 KB of heap five minutes after they were disconnected
+# (measured 2026-12-12). Sockets that do not set the option close as before.
+CONFIG_LWIP_SO_LINGER=y
+
 # Online update (components/ota_update): an image loaded via OTA starts as
 # PENDING_VERIFY and is only confirmed after it has run stably; otherwise the
 # bootloader boots the previous one. This lives in the BOOTLOADER — which only

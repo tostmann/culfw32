@@ -6,6 +6,7 @@
 #include "transport.hpp"
 #include "tx_queue.hpp"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include <atomic>
 #include <memory>
 
@@ -41,6 +42,10 @@ public:
     esp_err_t   write(std::span<const uint8_t> data) override;
     void        on_rx(RxCallback cb) override { rx_cb_ = std::move(cb); }
     size_t      tx_backlog() const override { return txq_ ? txq_->pending() : 0; }
+    // Ein Segment: so viel belegt lwIP fuer jedes Segment, auch fuer ein
+    // kurzes (LWIP_NETIF_TX_SINGLE_PBUF), und mit TCP_NODELAY ist jeder send()
+    // eines.
+    size_t      batch_bytes() const override { return CONFIG_LWIP_TCP_MSS; }
     void        set_reply_wait(bool on) override { reply_wait_ = on; }
 
     // Wird gerufen aus dem rx-task NACH EOF/error/stop, BEVOR der Task sich

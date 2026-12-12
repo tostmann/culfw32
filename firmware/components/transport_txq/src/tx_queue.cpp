@@ -22,6 +22,23 @@ constexpr size_t   kMaxQueues  = 24;
 // Wartet ein Client auf Platz, sieht der Sende-Task spaetestens so oft nach;
 // neue Daten anderer Clients wecken ihn direkt.
 constexpr int      kPollUs     = 20 * 1000;
+// Unter kReplyMinHeap freiem Heap warten Antworten (write_blocking), bis wieder
+// etwas frei ist. Ein Segment kostet bis zu ~3 KB: den lwIP-Puffer bis zur
+// Quittung und die Kopie im WLAN-Treiber, bis es gesendet ist. Acht Clients, die
+// zugleich `??` lasen, liessen ohne Grenze 84 Byte uebrig, einmal war der Stick
+// 3 s ohne Netz; mit ihr bleiben rund 10 KB (gemessen 12.12.2026). Gewartet wird
+// hoechstens kHeapWaitUs je Aufruf, dann trotzdem gesendet, und danach nicht
+// wieder, bis die Grenze einmal eingehalten war. Waehrend eines Online-Updates
+// gilt sie nicht: den Heap belegt dann der Download, Warten gaebe nichts frei.
+constexpr size_t   kReplyMinHeap = 20 * 1024;
+constexpr int64_t  kHeapWaitUs   = 500 * 1000;
+// Ist beim Trennen weniger frei, trennt drop_() mit RST statt geordnet. Ein
+// geordnet getrennter Client, der nicht mehr quittiert, haelt rund 14 KB fest.
+// Stauten im Netzaussetzer eine Antwort und drei Push-Clients, waren beim
+// ersten der drei noch 33 bis 42 KB frei (gemessen 12.12.2026): so viele sollen
+// danach vom Ende erfahren. Ueber kReplyMinHeap bleiben, sonst warteten die
+// Antworten an alle anderen.
+constexpr size_t   kResetMinHeap = 24 * 1024;
 constexpr uint32_t kPumpStack  = 3072;
 constexpr UBaseType_t kPumpPrio = 6;      // wie die TcpRxPool-Worker, unter den Funk-Tasks
 // Ohne wartende Clients sieht der Sende-Task so oft nach, ob ein Online-Update
@@ -36,6 +53,10 @@ std::atomic<uint32_t> s_nobuf_drops{0};
 std::atomic<uint32_t> s_error_drops{0};
 std::atomic<uint32_t> s_peak{0};
 std::atomic<size_t>   s_budget_used{0};
+// Antworten pruefen den Heap und senden am Stueck; getrennt saehen alle Worker
+// denselben freien Heap und sendeten zugleich. Immer vor TxQueue::mtx_ nehmen:
+// wer mtx_ haelt, wartet so nie auf einen anderen Client.
+SemaphoreHandle_t     s_reply_mtx = nullptr;   // TxPump legt ihn an
 }  // namespace
 
 // Sende-Task: schiebt die Puffer aller Clients nach und trennt, wer staut.
@@ -68,6 +89,7 @@ public:
 private:
     TxPump() {
         mtx_ = xSemaphoreCreateMutex();
+        s_reply_mtx = xSemaphoreCreateMutex();
         if (xTaskCreate(&TxPump::run_trampoline_, "tx-pump", kPumpStack, this,
                         kPumpPrio, &task_) != pdPASS) {
             ESP_LOGE(TAG, "tx-pump task not created");
@@ -237,13 +259,27 @@ void TxQueue::drop_(Drop why, int err) {
         case Drop::Shed:     s_nobuf_drops.fetch_add(1); break;
         case Drop::Error:    s_error_drops.fetch_add(1); break;
     }
+    // Geordnet geschlossen wiederholt lwIP, was der Client nicht quittiert hat,
+    // samt FIN: hat nur das Netz ausgesetzt, erfaehrt er danach vom Ende. Das
+    // haelt bis zu 12 Wiederholungen lang Heap fest, wenn sein Rechner weg ist,
+    // ebenso, wenn er nur nicht liest (gemessen 12.12.2026: drei verschwundene
+    // Clients, 41 KB ueber 5 min nach der Trennung). Ein RST gibt ihn sofort
+    // frei, geht aber nur einmal hinaus; geht er verloren, haelt ein Client, der
+    // nur hoert, die Verbindung weiter fuer offen. Darum RST nur, wenn der Heap
+    // gebraucht wird. Scheitert die Option (lwIP braucht dafuer selbst etwas
+    // Heap), bleibt es beim geordneten Schliessen. CONFIG_LWIP_SO_LINGER.
+    const struct linger abort_now = {.l_onoff = 1, .l_linger = 0};
+    const bool want_rst = why == Drop::Shed ||
+                          heap_caps_get_free_size(MALLOC_CAP_DEFAULT) < kResetMinHeap;
+    const bool rst = want_rst &&
+                     ::setsockopt(fd_, SOL_SOCKET, SO_LINGER, &abort_now, sizeof(abort_now)) == 0;
     if (why == Drop::Error) {
         // Meist hat der Client die Verbindung schon beendet (ECONNRESET,
         // EPIPE) oder das Netif ist weg (EHOSTUNREACH beim WLAN-Reconnect);
         // nur zaehlen, die Konsole nicht bei jedem Verbindungsende vollschreiben.
         ESP_LOGI(TAG, "%s fd=%d send error %d, disconnecting", kind, fd_, err);
     } else {
-        ESP_LOGW(TAG, "%s fd=%d %s (backlog %u B, buffers %u/%u B, heap %u B), disconnecting",
+        ESP_LOGW(TAG, "%s fd=%d %s (backlog %u B, buffers %u/%u B, heap %u B), disconnecting%s",
                  kind, fd_,
                  why == Drop::Stall    ? "stalled"
                  : why == Drop::Slow   ? "too slow"
@@ -252,7 +288,8 @@ void TxQueue::drop_(Drop why, int err) {
                  static_cast<unsigned>(backlog),
                  static_cast<unsigned>(s_budget_used.load()),
                  static_cast<unsigned>(kBudgetBytes),
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DEFAULT)));
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DEFAULT)),
+                 rst ? " (RST)" : want_rst ? " (RST failed)" : "");
     }
     ::shutdown(fd_, SHUT_RDWR);
 }
@@ -262,10 +299,8 @@ bool TxQueue::service_(int64_t now, bool shed, int& fd_out) {
     bool waiting = false;
     if (shed && !closed_ && !dropped_ && buf_) {
         // Online-Update laeuft: den Puffer fuer den TLS-Download freigeben und
-        // keine weiteren Antworten erzeugen. Die lwIP-Sendepuffer bleiben,
-        // bis der Peer bestaetigt oder mit RST antwortet: shutdown() schliesst
-        // geordnet, ein toter Peer haelt sie ueber die Wiederholungen (Review
-        // 0907 F1).
+        // keine weiteren Antworten erzeugen. Die lwIP-Sendepuffer gibt drop_()
+        // mit frei.
         drop_(Drop::Shed);
     } else if (!closed_ && !dropped_ && !writer_active_ && len_ > 0) {
         size_t sent = 0;
@@ -311,6 +346,7 @@ esp_err_t TxQueue::write_blocking(std::span<const uint8_t> a, std::span<const ui
     if (a.empty() && b.empty()) return ESP_OK;
     const int64_t t_enter = esp_timer_get_time();
     int64_t stall_since = t_enter;
+    int64_t heap_since = 0;     // wartet seit dann auf Heap; 0 = gar nicht
     size_t progress = 0;
     bool waited = false;
     // Die Zeit in diesem Aufruf geht vom Budget ab, auf jedem Rueckweg.
@@ -336,60 +372,87 @@ esp_err_t TxQueue::write_blocking(std::span<const uint8_t> a, std::span<const ui
     //    gemessen). Gewartet wird, solange der Puffer abfliesst; es gilt seine
     //    Stau-Uhr. Laeuft sie ab, wird getrennt, statt die Antwort still zu
     //    verwerfen (Review 0903 M2).
+    //    Auch auf Heap (kReplyMinHeap) wird hier gewartet, vor dem ersten Byte
+    //    und ohne writer_active_: die Zeilen anderer Schreiber gehen derweil
+    //    direkt hinaus. Sonst brauchten sie den Puffer, dessen malloc gerade
+    //    bei knappem Heap scheitert, und der Client wuerde getrennt (Review
+    //    0232 M1).
     for (;;) {
-        xSemaphoreTake(mtx_, portMAX_DELAY);
-        if (closed_ || dropped_ || last_) {
-            xSemaphoreGive(mtx_);
-            return ESP_ERR_INVALID_STATE;
+        xSemaphoreTake(s_reply_mtx, portMAX_DELAY);
+        if (xSemaphoreTake(mtx_, pdMS_TO_TICKS(20)) != pdTRUE) {
+            // drop_() haelt mtx_ laenger, wenn lwIP der Speicher fehlt, um die
+            // Verbindung zu schliessen (Review 0232 R3): die Antworten an
+            // andere Clients solange nicht aufhalten.
+            xSemaphoreGive(s_reply_mtx);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
         const int64_t now = esp_timer_get_time();
-        if (over_budget(now)) {
-            drop_(Drop::Slow);
-            xSemaphoreGive(mtx_);
-            return ESP_ERR_TIMEOUT;
+        const bool gone = closed_ || dropped_ || last_;
+        const bool late = !gone && over_budget(now);
+        const bool ready = !gone && !late && len_ == 0 && !writer_active_;
+        bool hold = false;
+        if (ready) {
+            const bool scarce = !s_shedding.load() &&
+                heap_caps_get_free_size(MALLOC_CAP_DEFAULT) < kReplyMinHeap;
+            if (scarce && heap_since == 0) heap_since = now;
+            if (!scarce) heap_waited_ = false;
+            else if (now - heap_since >= kHeapWaitUs) heap_waited_ = true;
+            hold = scarce && !heap_waited_;
         }
-        if (len_ == 0 && !writer_active_) {
+        if (ready && !hold) {
             writer_active_ = true;
-            if (waited) {
+            if (waited && heap_since == 0) {
                 // Der Puffer ist eben leer geworden: seine Stau-Uhr laeuft in
-                // Schritt 2 weiter, statt neu anzufangen.
+                // Schritt 2 weiter, statt neu anzufangen. Nicht nach einem
+                // Warten auf Heap, daran ist der Client nicht schuld.
                 stall_since = stall_since_;
                 progress = progress_;
             } else {
                 stall_since = now;
             }
-            xSemaphoreGive(mtx_);
-            break;
+            break;      // beide Sperren bleiben bis nach dem ersten send()
         }
-        // Ohne Puffer (anderer blockierender Schreiber aktiv) zaehlt die
-        // eigene Wartezeit.
-        const bool ring = (len_ > 0);
-        const int64_t since = ring ? stall_since_ : t_enter;
-        if (now - since >= kStallUs) {
-            drop_(Drop::Stall);
-            xSemaphoreGive(mtx_);
-            return ESP_ERR_TIMEOUT;
+        xSemaphoreGive(s_reply_mtx);
+        esp_err_t end = ESP_OK;
+        if (gone) {
+            end = ESP_ERR_INVALID_STATE;
+        } else if (late) {
+            drop_(Drop::Slow);
+            end = ESP_ERR_TIMEOUT;
+        } else if (!hold) {
+            // Ohne Puffer (anderer blockierender Schreiber aktiv) zaehlt die
+            // eigene Wartezeit.
+            const bool ring = (len_ > 0);
+            if (now - (ring ? stall_since_ : t_enter) >= kStallUs) {
+                drop_(Drop::Stall);
+                end = ESP_ERR_TIMEOUT;
+            }
+            if (ring) waited = true;
         }
         xSemaphoreGive(mtx_);
-        if (ring) waited = true;
+        if (end != ESP_OK) return end;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     // 2) Direkt senden; andere Schreiber haengen solange an den Puffer an, und
-    //    der Sende-Task laesst ihn liegen (writer_active_).
+    //    der Sende-Task laesst ihn liegen (writer_active_). Was der erste send()
+    //    nicht nimmt, geht nach, sobald der Client Platz macht, ohne weitere
+    //    Pruefung des Heaps: ein Block (LineBatch) ist nur ein Segment lang.
     esp_err_t res = ESP_OK;
+    bool first = true;
     const std::span<const uint8_t> parts[2] = {a, b};
     for (auto part : parts) {
         const uint8_t* p = part.data();
         size_t left = part.size();
         while (left > 0) {
-            xSemaphoreTake(mtx_, portMAX_DELAY);
-            if (closed_ || dropped_) {
+            if (!first) xSemaphoreTake(mtx_, portMAX_DELAY);
+            const int64_t now = esp_timer_get_time();
+            if (!first && (closed_ || dropped_)) {
                 xSemaphoreGive(mtx_);
                 res = ESP_ERR_INVALID_STATE;
                 break;
             }
-            const int64_t now = esp_timer_get_time();
-            if (over_budget(now)) {
+            if (!first && over_budget(now)) {
                 drop_(Drop::Slow);
                 xSemaphoreGive(mtx_);
                 res = ESP_ERR_TIMEOUT;
@@ -397,6 +460,8 @@ esp_err_t TxQueue::write_blocking(std::span<const uint8_t> a, std::span<const ui
             }
             const ssize_t n = ::send(fd_, p, left, MSG_DONTWAIT);
             const int e = errno;
+            if (first) xSemaphoreGive(s_reply_mtx);
+            first = false;
             if (n > 0) {
                 xSemaphoreGive(mtx_);
                 p += n;

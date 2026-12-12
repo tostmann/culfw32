@@ -29,6 +29,7 @@
 #include "tcp_client_transport.hpp"
 #include "transport_websocket.hpp"
 #include "config_registry.hpp"
+#include "line_batch.hpp"
 #include "rf_stats.hpp"
 #include "system_monitor.hpp"
 #include "transport_usbcdc.hpp"
@@ -43,6 +44,7 @@
 #include <cstring>
 #include <cctype>
 #include <array>
+#include <string_view>
 
 namespace culfw32 {
 
@@ -2619,6 +2621,131 @@ void handle_x(std::span<const char> args, Transport* src, uint8_t slot_id,
     (void)src; (void)slot_id;
 }
 
+// `?stats` — kompakter Tabular-Dump (RfStats::format_text + Stack-Highwater).
+// Zusaetzlich bleiben die einzelnen `stats.*`-Keys ueber `?stats.rf.lovf`
+// etc abrufbar.
+// Eigene Funktion, und dispatch_line() ruft sie neben handle_questionmark()
+// auf statt darin: sonst liegen die 2 KB fuer buf bei jedem `?`-Befehl auf dem
+// Stack. Ein tcp-rx-Worker hat 6 KB; `?dump` liess davon 264 B uebrig, und 192 B,
+// wenn er dabei den Client trennte (gemessen 12.12.2026).
+[[gnu::noinline]] void handle_stats(Transport* src, RfManager* mgr) {
+    char buf[2048];
+    size_t n = RfStats::instance().format_text(buf, sizeof(buf));
+    if (n + 2 < sizeof(buf)) {
+        // Sys-Header: Uptime, Boot/Crash-Counter, Reset-Reason.
+        n += std::snprintf(buf + n, sizeof(buf) - n,
+            "\r\nsys: uptime=%s total=%s boot=%u crash=%u last=%s\r\n",
+            SystemMonitor::format_uptime(SystemMonitor::instance().session_uptime_s()).c_str(),
+            SystemMonitor::format_uptime(SystemMonitor::instance().uptime_total_s()).c_str(),
+            static_cast<unsigned>(SystemMonitor::instance().boot_count()),
+            static_cast<unsigned>(SystemMonitor::instance().crash_count()),
+            SystemMonitor::reset_reason_short(SystemMonitor::instance().last_reset()));
+    }
+    // Die-Temperatur des ESP32-C6 (nicht Umgebung), Min/Max seit Boot.
+    if (n + 2 < sizeof(buf)) {
+        const auto t = SystemMonitor::instance().chip_temp();
+        if (t.valid) {
+            n += std::snprintf(buf + n, sizeof(buf) - n,
+                "temp: chip=%sC min=%sC max=%sC\r\n",
+                SystemMonitor::format_dc(t.now_dc).c_str(),
+                SystemMonitor::format_dc(t.min_dc).c_str(),
+                SystemMonitor::format_dc(t.max_dc).c_str());
+        } else {
+            n += std::snprintf(buf + n, sizeof(buf) - n, "temp: chip=n/a\r\n");
+        }
+    }
+    // USB-CDC TX-Queue Telemetrie (Producer-Consumer-Diagnose).
+    // Bilanz: enq = sent + evict + drop_gone (+ ggf. in-flight); drop_full
+    // zaehlt write()-Aufrufe die nicht mehr in die Queue passten.
+    if (auto* cdc = UsbCdcTransport::instance(); cdc && n + 2 < sizeof(buf)) {
+        n += std::snprintf(buf + n, sizeof(buf) - n,
+            "cdc: enq=%u sent=%u evict=%u drop_full=%u drop_gone=%u\r\n",
+            static_cast<unsigned>(cdc->tx_enqueued()),
+            static_cast<unsigned>(cdc->tx_sent()),
+            static_cast<unsigned>(cdc->tx_evicted_oldest()),
+            static_cast<unsigned>(cdc->tx_dropped_full()),
+            static_cast<unsigned>(cdc->tx_dropped_host_gone()));
+    }
+    // CC1101-PLL-Telemetrie pro Slot. lost>0 = der Heartbeat sah den Chip
+    // in RX ohne Lock (FSCAL1==0x3F, SWRS061I §22.1 p.58) und hat
+    // nachkalibriert; relock>0 = dabei war ein Retry noetig; fail>0 = Lock
+    // nicht wiederhergestellt, der Slot ist funktional taub. Alles bleibt
+    // sonst unsichtbar, weil ein CC1101 ohne Lock keinen Fehler meldet,
+    // sondern einfach schweigt.
+    if (mgr && n + 2 < sizeof(buf)) {
+        for (uint8_t s = 0; s < mgr->slot_count(); ++s) {
+            uint32_t lost = 0, relocks = 0, failures = 0;
+            if (mgr->cc_pll_counters(s, lost, relocks, failures) != ESP_OK) continue;
+            // RX-FIFO: extra = Folgerahmen, in derselben Runde hinter einem
+            // anderen gelesen (Bergungen durch den Heartbeat zaehlen nicht);
+            // stale = GDO2 stand bei leerem FIFO; resync = Rahmenkopf passte
+            // nicht oder CRC_OK fehlte, FIFO geflusht (Overflow zaehlt nicht).
+            uint32_t extra = 0, stale = 0, resync = 0;
+            mgr->cc_rx_counters(s, extra, stale, resync);
+            if (n + 2 >= sizeof(buf)) break;
+            n += std::snprintf(buf + n, sizeof(buf) - n,
+                "cc%u: pll_lost=%u pll_relock=%u pll_fail=%u"
+                " rx_extra=%u rx_stale=%u rx_resync=%u\r\n",
+                static_cast<unsigned>(s),
+                static_cast<unsigned>(lost),
+                static_cast<unsigned>(relocks),
+                static_cast<unsigned>(failures),
+                static_cast<unsigned>(extra),
+                static_cast<unsigned>(stale),
+                static_cast<unsigned>(resync));
+        }
+    }
+    // TcpRxPool-Telemetrie — Saettigung (pending) und Job-Bilanz.
+    if (n + 2 < sizeof(buf)) {
+        auto& pool = TcpRxPool::instance();
+        n += std::snprintf(buf + n, sizeof(buf) - n,
+            "tcp-pool: workers=%u pending=%u submitted=%u completed=%u rejected=%u\r\n",
+            static_cast<unsigned>(pool.pool_size()),
+            static_cast<unsigned>(pool.queue_pending()),
+            static_cast<unsigned>(pool.jobs_submitted()),
+            static_cast<unsigned>(pool.jobs_completed()),
+            static_cast<unsigned>(pool.jobs_rejected()));
+    }
+    // Netz-Clients ueber die TxQueue (seit 0.1.902), getrennt nach 3 s ohne
+    // Abfluss (TCP bzw. WebSocket), weil ihr Puffer voll war (overflow),
+    // weil kein Puffer frei war (nobuf: Budget fuer vier gestaute Clients
+    // erschoepft, malloc gescheitert oder Online-Update laeuft, Log
+    // "shed") oder nach einem Sendefehler
+    // (err: Client weg, Netif down). queue_peak = groesster Rueckstand
+    // eines Clients seit Boot. Neue Felder nur hinten anhaengen.
+    if (n + 2 < sizeof(buf)) {
+        n += std::snprintf(buf + n, sizeof(buf) - n,
+            "tcp-tx: stall_drop=%u ws_stall_drop=%u overflow_drop=%u queue_peak=%u"
+            " nobuf_drop=%u err_drop=%u\r\n",
+            static_cast<unsigned>(TcpClientTransport::stall_drops()),
+            static_cast<unsigned>(WebSocketTransport::stall_drops()),
+            static_cast<unsigned>(TxQueue::overflow_drops()),
+            static_cast<unsigned>(TxQueue::peak_bytes()),
+            static_cast<unsigned>(TxQueue::nobuf_drops()),
+            static_cast<unsigned>(TxQueue::error_drops()));
+    }
+    if (n + 2 < sizeof(buf)) {
+        n += std::snprintf(buf + n, sizeof(buf) - n, "\r\n");
+    }
+    // Erste Haelfte (rfstats + sys + cdc + tcp-pool) schon jetzt rausgeben —
+    // mit wachsendem Task-Inventar (Pool fuegt 8 Worker hinzu) ueberschritt
+    // das Ein-Stueck-`write()` TX_SCRATCH=2048 → USB-CDC drop-full, kompletter
+    // `?stats`-Reply ging verloren. Split per Sektion umgeht das. (Teile
+    // ueber 1024 B verlor bis 0.2.23 zusaetzlich der USB-Treiber, siehe
+    // transport_usbcdc tx_task.)
+    // Buffer wird wiederverwendet — keine zweite 2-KB-Allocation auf dem
+    // Stack der usb-cdc-rx-Task (sonst Stack-Overflow, MCAUSE=0x1b).
+    if (n > 0 && src) {
+        src->write({reinterpret_cast<const uint8_t*>(buf), n});
+    }
+    // Zweiter Chunk: Task-Highwater-Tabelle, wiederverwendeter Buffer
+    // (mit WLAN ~1250 B; format_task_stats kuerzt auf ganze Zeilen).
+    n = SystemMonitor::instance().format_task_stats(buf, sizeof(buf));
+    if (n > 0 && src) {
+        src->write({reinterpret_cast<const uint8_t*>(buf), n});
+    }
+}
+
 // `?`-Befehl: ConfigRegistry-Introspection (CULFW32-Erweiterung).
 //   ?              KEIN Registry-Befehl: antwortet wie a-culfw mit
 //                  "? (? is unknown) Use one of ..." (dispatch_line). FHEM
@@ -2630,7 +2757,7 @@ void handle_x(std::span<const char> args, Transport* src, uint8_t slot_id,
 //                  "<key>\t<type>\t<flags>\t<value>" (für JSON-Parser-Adapter).
 // Frontend-Eingang fuer kuenftige UI/MQTT-Komponenten.
 void handle_questionmark(std::span<const char> args, Transport* src,
-                          uint8_t slot_id, ConfigRegistry* cfg, RfManager* mgr) {
+                          uint8_t slot_id, ConfigRegistry* cfg) {
     if (!cfg) {
         write_prefixed(src, slot_id, "? ERR cfg unavail\r\n");
         return;
@@ -2652,6 +2779,7 @@ void handle_questionmark(std::span<const char> args, Transport* src,
 
     if (args.size() == 1 && args[0] == '?') {
         // `??` — schoene Tabelle.
+        LineBatch out(src);
         cfg->iter([&](const ConfigEntry& e) {
             char buf[256];
             std::string val = cfg->get(e.key);
@@ -2659,135 +2787,12 @@ void handle_questionmark(std::span<const char> args, Transport* src,
                           e.key.c_str(), val.c_str(),
                           e.unit.empty() ? "" : " ",
                           e.unit.empty() ? "" : e.unit.c_str());
-            write_prefixed(src, slot_id, buf);
+            write_prefixed(&out, slot_id, buf);
         });
         char buf[64];
         std::snprintf(buf, sizeof(buf), "? %u entries\r\n",
                       static_cast<unsigned>(cfg->size()));
-        write_prefixed(src, slot_id, buf);
-        return;
-    }
-
-    // `?stats` — kompakter Tabular-Dump (RfStats::format_text + Stack-Highwater).
-    // Zusaetzlich bleiben die einzelnen `stats.*`-Keys ueber `?stats.rf.lovf`
-    // etc abrufbar.
-    if (args.size() == 5 && args[0] == 's' && args[1] == 't' && args[2] == 'a'
-        && args[3] == 't' && args[4] == 's') {
-        char buf[2048];
-        size_t n = RfStats::instance().format_text(buf, sizeof(buf));
-        if (n + 2 < sizeof(buf)) {
-            // Sys-Header: Uptime, Boot/Crash-Counter, Reset-Reason.
-            n += std::snprintf(buf + n, sizeof(buf) - n,
-                "\r\nsys: uptime=%s total=%s boot=%u crash=%u last=%s\r\n",
-                SystemMonitor::format_uptime(SystemMonitor::instance().session_uptime_s()).c_str(),
-                SystemMonitor::format_uptime(SystemMonitor::instance().uptime_total_s()).c_str(),
-                static_cast<unsigned>(SystemMonitor::instance().boot_count()),
-                static_cast<unsigned>(SystemMonitor::instance().crash_count()),
-                SystemMonitor::reset_reason_short(SystemMonitor::instance().last_reset()));
-        }
-        // Die-Temperatur des ESP32-C6 (nicht Umgebung), Min/Max seit Boot.
-        if (n + 2 < sizeof(buf)) {
-            const auto t = SystemMonitor::instance().chip_temp();
-            if (t.valid) {
-                n += std::snprintf(buf + n, sizeof(buf) - n,
-                    "temp: chip=%sC min=%sC max=%sC\r\n",
-                    SystemMonitor::format_dc(t.now_dc).c_str(),
-                    SystemMonitor::format_dc(t.min_dc).c_str(),
-                    SystemMonitor::format_dc(t.max_dc).c_str());
-            } else {
-                n += std::snprintf(buf + n, sizeof(buf) - n, "temp: chip=n/a\r\n");
-            }
-        }
-        // USB-CDC TX-Queue Telemetrie (Producer-Consumer-Diagnose).
-        // Bilanz: enq = sent + evict + drop_gone (+ ggf. in-flight); drop_full
-        // zaehlt write()-Aufrufe die nicht mehr in die Queue passten.
-        if (auto* cdc = UsbCdcTransport::instance(); cdc && n + 2 < sizeof(buf)) {
-            n += std::snprintf(buf + n, sizeof(buf) - n,
-                "cdc: enq=%u sent=%u evict=%u drop_full=%u drop_gone=%u\r\n",
-                static_cast<unsigned>(cdc->tx_enqueued()),
-                static_cast<unsigned>(cdc->tx_sent()),
-                static_cast<unsigned>(cdc->tx_evicted_oldest()),
-                static_cast<unsigned>(cdc->tx_dropped_full()),
-                static_cast<unsigned>(cdc->tx_dropped_host_gone()));
-        }
-        // CC1101-PLL-Telemetrie pro Slot. lost>0 = der Heartbeat sah den Chip
-        // in RX ohne Lock (FSCAL1==0x3F, SWRS061I §22.1 p.58) und hat
-        // nachkalibriert; relock>0 = dabei war ein Retry noetig; fail>0 = Lock
-        // nicht wiederhergestellt, der Slot ist funktional taub. Alles bleibt
-        // sonst unsichtbar, weil ein CC1101 ohne Lock keinen Fehler meldet,
-        // sondern einfach schweigt.
-        if (mgr && n + 2 < sizeof(buf)) {
-            for (uint8_t s = 0; s < mgr->slot_count(); ++s) {
-                uint32_t lost = 0, relocks = 0, failures = 0;
-                if (mgr->cc_pll_counters(s, lost, relocks, failures) != ESP_OK) continue;
-                // RX-FIFO: extra = Folgerahmen, in derselben Runde hinter einem
-                // anderen gelesen (Bergungen durch den Heartbeat zaehlen nicht);
-                // stale = GDO2 stand bei leerem FIFO; resync = Rahmenkopf passte
-                // nicht oder CRC_OK fehlte, FIFO geflusht (Overflow zaehlt nicht).
-                uint32_t extra = 0, stale = 0, resync = 0;
-                mgr->cc_rx_counters(s, extra, stale, resync);
-                if (n + 2 >= sizeof(buf)) break;
-                n += std::snprintf(buf + n, sizeof(buf) - n,
-                    "cc%u: pll_lost=%u pll_relock=%u pll_fail=%u"
-                    " rx_extra=%u rx_stale=%u rx_resync=%u\r\n",
-                    static_cast<unsigned>(s),
-                    static_cast<unsigned>(lost),
-                    static_cast<unsigned>(relocks),
-                    static_cast<unsigned>(failures),
-                    static_cast<unsigned>(extra),
-                    static_cast<unsigned>(stale),
-                    static_cast<unsigned>(resync));
-            }
-        }
-        // TcpRxPool-Telemetrie — Saettigung (pending) und Job-Bilanz.
-        if (n + 2 < sizeof(buf)) {
-            auto& pool = TcpRxPool::instance();
-            n += std::snprintf(buf + n, sizeof(buf) - n,
-                "tcp-pool: workers=%u pending=%u submitted=%u completed=%u rejected=%u\r\n",
-                static_cast<unsigned>(pool.pool_size()),
-                static_cast<unsigned>(pool.queue_pending()),
-                static_cast<unsigned>(pool.jobs_submitted()),
-                static_cast<unsigned>(pool.jobs_completed()),
-                static_cast<unsigned>(pool.jobs_rejected()));
-        }
-        // Netz-Clients ueber die TxQueue (seit 0.1.902), getrennt nach 3 s ohne
-        // Abfluss (TCP bzw. WebSocket), weil ihr Puffer voll war (overflow),
-        // weil kein Puffer frei war (nobuf: Budget fuer vier gestaute Clients
-        // erschoepft, malloc gescheitert oder Online-Update laeuft, Log
-        // "shed") oder nach einem Sendefehler
-        // (err: Client weg, Netif down). queue_peak = groesster Rueckstand
-        // eines Clients seit Boot. Neue Felder nur hinten anhaengen.
-        if (n + 2 < sizeof(buf)) {
-            n += std::snprintf(buf + n, sizeof(buf) - n,
-                "tcp-tx: stall_drop=%u ws_stall_drop=%u overflow_drop=%u queue_peak=%u"
-                " nobuf_drop=%u err_drop=%u\r\n",
-                static_cast<unsigned>(TcpClientTransport::stall_drops()),
-                static_cast<unsigned>(WebSocketTransport::stall_drops()),
-                static_cast<unsigned>(TxQueue::overflow_drops()),
-                static_cast<unsigned>(TxQueue::peak_bytes()),
-                static_cast<unsigned>(TxQueue::nobuf_drops()),
-                static_cast<unsigned>(TxQueue::error_drops()));
-        }
-        if (n + 2 < sizeof(buf)) {
-            n += std::snprintf(buf + n, sizeof(buf) - n, "\r\n");
-        }
-        // Erste Haelfte (rfstats + sys + cdc + tcp-pool) schon jetzt rausgeben —
-        // mit wachsendem Task-Inventar (Pool fuegt 8 Worker hinzu) ueberschritt
-        // das Ein-Stueck-`write()` TX_SCRATCH=2048 → USB-CDC drop-full, kompletter
-        // `?stats`-Reply ging verloren. Split per Sektion umgeht das. (Teile
-        // ueber 1024 B verlor bis 0.2.23 zusaetzlich der USB-Treiber, siehe
-        // transport_usbcdc tx_task.)
-        // Buffer wird wiederverwendet — keine zweite 2-KB-Allocation auf dem
-        // Stack der usb-cdc-rx-Task (sonst Stack-Overflow, MCAUSE=0x1b).
-        if (n > 0 && src) {
-            src->write({reinterpret_cast<const uint8_t*>(buf), n});
-        }
-        // Zweiter Chunk: Task-Highwater-Tabelle, wiederverwendeter Buffer
-        // (mit WLAN ~1250 B; format_task_stats kuerzt auf ganze Zeilen).
-        n = SystemMonitor::instance().format_task_stats(buf, sizeof(buf));
-        if (n > 0 && src) {
-            src->write({reinterpret_cast<const uint8_t*>(buf), n});
-        }
+        write_prefixed(&out, slot_id, buf);
         return;
     }
 
@@ -2912,6 +2917,7 @@ void handle_questionmark(std::span<const char> args, Transport* src,
     // `?dump` — maschinenlesbar.
     if (args.size() == 4 && args[0] == 'd' && args[1] == 'u'
         && args[2] == 'm' && args[3] == 'p') {
+        LineBatch out(src);
         cfg->iter([&](const ConfigEntry& e) {
             char buf[320];
             std::string val = cfg->get(e.key);
@@ -2921,7 +2927,7 @@ void handle_questionmark(std::span<const char> args, Transport* src,
                           e.readonly()  ? "R" : "-",
                           e.sensitive() ? "S" : "-",
                           val.c_str());
-            write_prefixed(src, slot_id, buf);
+            write_prefixed(&out, slot_id, buf);
         });
         return;
     }
@@ -3074,7 +3080,9 @@ void dispatch_line(std::span<const char> line, Transport* src, const FrontendSer
             // (`get cmds`) und wartet 3 s auf "Use one of" — ohne die Zeile
             // trennt es die Verbindung. Die Registry-Tabelle liegt unter `??`.
             if (args.empty()) write_unknown(src, original, s.rf_manager);
-            else handle_questionmark(args, src, slot_id, s.config, s.rf_manager);
+            else if (std::string_view(args.data(), args.size()) == "stats")
+                handle_stats(src, s.rf_manager);
+            else handle_questionmark(args, src, slot_id, s.config);
             break;
         default:
             // Unbekanntes Tag → Legacy-Fehlermeldung byte-genau a-culfw.

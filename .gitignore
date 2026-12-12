@@ -68,6 +68,7 @@ test/wmbus_webui_2026-11-20/
 test/hmu_a112_2026-12-10/
 test/hmu_multipart_2026-12-11/
 test/hmu_wakereport_2026-12-12/
+test/tcp_reply_heap_2026-12-12/
 
 # Product photos, stored locally — not part of the firmware sources
 /pics/

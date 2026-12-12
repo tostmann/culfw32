@@ -5,6 +5,7 @@
 #include "rf_manager.hpp"
 #include "rf_protocol.hpp"
 #include "config_registry.hpp"
+#include "line_batch.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -245,6 +246,8 @@ void JsonFrontend::push_tick_() {
     xSemaphoreTake(mtx_, portMAX_DELAY);
     snap = transports_;
     xSemaphoreGive(mtx_);
+    std::vector<std::unique_ptr<LineBatch>> out;
+    for (auto& t : snap) out.push_back(std::make_unique<LineBatch>(t.get()));
     services_.config->iter([&](const ConfigEntry& e) {
         if (!e.readonly()) return;
         if (thin && e.key.compare(0, keep_len, push_keep_) != 0) return;
@@ -253,9 +256,9 @@ void JsonFrontend::push_tick_() {
         cJSON_AddStringToObject(o, "key", e.key.c_str());
         cJSON_AddStringToObject(o, "value", services_.config->get(e.key).c_str());
         const std::string json = render_and_free(o);
-        for (auto& t : snap) {
-            if (t->tx_backlog() > kPushSkipBacklog) continue;
-            t->write({reinterpret_cast<const uint8_t*>(json.data()), json.size()});
+        for (size_t i = 0; i < snap.size(); ++i) {
+            if (snap[i]->tx_backlog() > kPushSkipBacklog) continue;
+            out[i]->write({reinterpret_cast<const uint8_t*>(json.data()), json.size()});
         }
     });
 }
@@ -459,10 +462,11 @@ void JsonFrontend::send_dump_(Transport* t) {
     // libstdc++ ausloeste (Image ist mit -fno-exceptions, daher kein catch).
     // Stream-Pattern: dump_begin {count} → N × dump_item {...} → dump_end.
     // Der Web-UI-Client (web/app.js) sammelt items zwischen begin/end.
+    LineBatch out(t);
     cJSON* head = cJSON_CreateObject();
     cJSON_AddStringToObject(head, "event", "dump_begin");
     cJSON_AddNumberToObject(head, "count", services_.config->size());
-    emit_to_(t, render_and_free(head));
+    emit_to_(&out, render_and_free(head));
 
     services_.config->iter([&](const ConfigEntry& e) {
         cJSON* it = cJSON_CreateObject();
@@ -492,12 +496,12 @@ void JsonFrontend::send_dump_(Transport* t) {
         }
         if (!e.hass_device_class.empty())
             cJSON_AddStringToObject(it, "hass_device_class", e.hass_device_class.c_str());
-        emit_to_(t, render_and_free(it));
+        emit_to_(&out, render_and_free(it));
     });
 
     cJSON* tail = cJSON_CreateObject();
     cJSON_AddStringToObject(tail, "event", "dump_end");
-    emit_to_(t, render_and_free(tail));
+    emit_to_(&out, render_and_free(tail));
 }
 
 void JsonFrontend::send_tx_ack_(Transport* t, const char* proto, bool ok, const char* err) {

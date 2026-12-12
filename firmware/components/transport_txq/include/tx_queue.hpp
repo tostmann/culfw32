@@ -34,8 +34,10 @@ namespace culfw32 {
 //     ein Online-Update laeuft (set_shed_fn).
 // 3 s decken einen Netzaussetzer bis ~1 s samt TCP-Wiederholung (gemessen
 // 13.10.2026: 0,5-1 s Sperre -> bis 1,4 s ohne Fortschritt, 1,5-2 s -> bis
-// 4,4 s). Getrennt heisst shutdown(); den Deskriptor schliesst sein Besitzer
-// (TcpRxPool-Worker bzw. httpd), der vorher close() aufruft.
+// 4,4 s). Getrennt heisst shutdown(), bei knappem Heap mit SO_LINGER 0: dann geht
+// ein RST hinaus, und lwIP gibt die Sendepuffer sofort frei (drop_()). Den
+// Deskriptor schliesst sein Besitzer (TcpRxPool-Worker bzw. httpd), der vorher
+// close() aufruft.
 //
 // Der Puffer faengt Funkzeilen, Live-Push und kleine Antworten. Grosse
 // Antworten (JSON-dump ~28 KB, ??-Tabelle, ?stats) passen nicht hinein; sie
@@ -72,11 +74,16 @@ public:
     // Client getrennt: ESP_ERR_TIMEOUT. Ein Client, der stetig, aber langsam
     // abnimmt, haelt den Aufrufer entsprechend lange auf — deshalb nur fuer
     // Aufrufer, die dabei nichts sperren, was andere Tasks brauchen (Review
-    // 0903 H1). budget_us deckelt das: die Zeit in diesem Aufruf geht davon
-    // ab; ist es aufgebraucht, wird der Client getrennt (ESP_ERR_TIMEOUT),
-    // auch wenn er noch abnimmt. Der WS-Pfad gibt jedem empfangenen Frame ein
-    // Budget fuer alle Antworten darauf (Review 0905 F1). Was andere Tasks
-    // waehrenddessen schreiben, wird dahinter angehaengt.
+    // 0903 H1). Bei knappem Heap wartet jeder Aufruf ausserdem bis zu 0,5 s vor
+    // dem ersten Byte, statt den Heap mit Sendepuffern aufzubrauchen; die
+    // Stau-Uhr beginnt danach neu. War das Warten vergeblich, wartet erst
+    // wieder, wer den Heap erholt gesehen hat (kReplyMinHeap).
+    // budget_us deckelt das Warten insgesamt: die Zeit in diesem Aufruf geht
+    // davon ab; ist es aufgebraucht, wird der Client getrennt
+    // (ESP_ERR_TIMEOUT), auch wenn er noch abnimmt. Der WS-Pfad gibt jedem
+    // empfangenen Frame ein Budget fuer alle Antworten darauf (Review 0905 F1).
+    // Was andere Tasks schreiben, bevor das erste Byte hinaus ist, geht vorher
+    // hinaus, was sie danach schreiben, wird dahinter angehaengt.
     esp_err_t write_blocking(std::span<const uint8_t> a, std::span<const uint8_t> b = {},
                              int64_t* budget_us = nullptr);
 
@@ -134,6 +141,7 @@ private:
     bool                 dropped_ = false;
     bool                 last_ = false;
     bool                 writer_active_ = false;   // write_blocking sendet direkt
+    bool                 heap_waited_ = false;     // kHeapWaitUs vergeblich gewartet
 };
 
 } // namespace culfw32

@@ -227,6 +227,8 @@ The server listens on `0.0.0.0:2323` (a-culfw-compliant, `EE_IP4_TCPLINK_PORT`).
 
 Each connection gets its own LineBuf (max. 16 concurrent transports incl. USB and, if switched on, UART0). TCP_NODELAY is set — small culfw answers go out without Nagle delay.
 
+Long answers (`??`, `?dump`, the JSON dump on port 2324) and the JSON live push go out in blocks of up to one TCP segment (1440 bytes). A client that takes less than 256 bytes in 3 s while the stick has data waiting for it is disconnected: with a normal close, or with a TCP reset if less than 24 KB of memory are free or an online update is running. The reset is sent only once. If it gets lost in a network outage, a client that only listens keeps the dead connection until it sends something or its TCP keepalive fails.
+
 ### Connecting with `nc` (netcat)
 
 ```sh
@@ -333,6 +335,7 @@ No radio traffic. CULFW32 remains reachable via USB (and UART0 if switched on). 
 
 - **TLS**: none — port 2323 is plain text, a-culfw-compliant. Usually OK in the LAN; better not exposed directly to the Internet.
 - **Concurrent TCP clients**: max. 16 transports in total (USB, UART0 if switched on, n × TCP). A typical setup has 1–2 TCP clients (FHEM + lab console) and is comfortably below the limit.
+- **JSON live push**: every 5 s the stick sends all read-only values (about 140 values, 8.5 KB) at once to every client on port 2324. Three such clients stayed connected in our tests. With four or more the stick can run short of memory and disconnect some of them. In a 30-minute test two more clients connected every 48 s for a JSON dump, next to two permanent ones and a browser; once the stick disconnected the two new ones before they had asked. Of five permanent clients three were gone after 32 s. Five browsers on `/ws/json` stayed connected. A complete JSON dump ends with `dump_end`.
 - **Authentication on the TCP port**: none — but the **IP allowlist via `EWA`** at least restricts *which* IPs may connect at all. In the LAN, this is in practice sufficient for most home environments.
 
 ---
