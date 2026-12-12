@@ -343,10 +343,10 @@ const PROTOS = ['moritz','asksin','slowrf','native','fastrf','wmbus'];
 // Der Stick schickt alle 5 s jeden Readonly-Wert als eigene Nachricht (0.2.29:
 // 142 je Runde, davon 104 stats.<x>.<y>, 62 davon fuer diese Tabelle). Bis
 // 0.2.29 baute jeder der 104 die ganze Tabelle per innerHTML neu, auch hinter
-// einem anderen Reiter (Nutzerbericht 11.12.2026: Firefox 115 ESR wuchs mit
-// offener Config-Seite um 1,2 GB in 1,5 h). Jetzt nur bei sichtbarem
-// Stats-Reiter, einmal je Push-Runde (die Nachrichten einer Runde kommen in
-// wenigen ms) und nur, wenn sich der Inhalt geaendert hat.
+// einem anderen Reiter (Nutzerbericht 11.12.2026: Firefox 115 ESR bei etwa
+// 1,2 GB nach 1,5 h mit offener Config-Seite). Jetzt nur bei sichtbarem
+// Stats-Reiter, hoechstens alle 200 ms (die Tabellenwerte einer Runde kamen
+// in einer Aufzeichnung in 64 bis 94 ms) und nur bei geaendertem Inhalt.
 let protoTableDirty = true;
 let protoTableTimer = null;
 let protoTableHTML  = null;

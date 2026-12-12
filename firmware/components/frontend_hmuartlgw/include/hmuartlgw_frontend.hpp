@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <array>
+#include <atomic>
 #include <initializer_list>
 #include <memory>
 #include <vector>
@@ -207,18 +208,16 @@ private:
     // nach dem letzten Teil (im selben Mitschnitt).
     //
     // Ebenso gehalten wird nach einem Weckrahmen oder einer Auftragsantwort mit
-    // Weck-Flag (Review 0229b M1), auf die wake_reply_() mit A112 antwortet: vom
-    // Empfang des Rahmens bis zur Quittung des Geraets auf das A112, laengstens
-    // kWakeAckWaitUs nach dessen Start. Diese Quittung gibt den Auftrag frei;
-    // ist er da schon angenommen, beginnt er kResendAfterAckUs nach ihr (auch
-    // der erste Versuch). Ein Auftrag, der erst nach der Quittung ankommt, geht
-    // sofort hinaus wie nach der Selbstquittung auf einen gewoehnlichen Rahmen
-    // (note_ack_sent_; nach einem Teil einer mehrteiligen Antwort wird er
-    // gehalten, siehe oben; FHEM schickt ihn direkt nach dem Weckrahmen,
-    // Review 0229 N2). Entfaellt das A112, geht
-    // der Auftrag sofort hinaus. Das Halten setzt wake_reply_() erst, nachdem
-    // der Rahmen an die Hosts ging; ein Auftrag, der in dieser Zeit ankommt,
-    // geht ungehalten hinaus (Review 0229-release N5, nicht beobachtet).
+    // Weck-Flag (Review 0229b M1), auf die wake_reply_() mit A112 antwortet: ab
+    // dem Empfang des Rahmens, noch bevor ihn ein Host bekommt, bis
+    // kResendAfterAckUs nach dem Start der Quittung des Geraets auf das A112.
+    // Das gilt auch fuer einen Auftrag, der erst nach der Quittung ankommt; ueber
+    // eine Legacy-Verbindung ist das der Regelfall, der Host bekommt den
+    // Weckrahmen dort erst mit ihr (siehe WakePending). Ohne Quittung endet das
+    // Halten kWakeAckWaitUs nach dem Start des A112, entfaellt das A112, sofort.
+    // Anders nach der Selbstquittung auf einen gewoehnlichen Rahmen
+    // (note_ack_sent_): ein Auftrag, der danach ankommt, geht sofort hinaus,
+    // ausser nach einem Teil einer mehrteiligen Antwort (siehe oben).
     struct SendJob {
         bool       active = false;
         uint32_t   gen    = 0;          // zaehlt je Auftrag hoch
@@ -315,11 +314,28 @@ private:
     // Originals orig_start_us). Wartet ein Auftrag an id auf den naechsten Teil,
     // geht er kResendAfterAckUs nach diesem Start hinaus.
     void        note_part_end_(const uint8_t* id, uint32_t orig_start_us);
+    // Weckrahmen eines Geraets, auf den es ein A112 bekommt, wie ihn die
+    // Legacy-Verbindungen spaeter bekommen (siehe WakePending).
+    struct WakeFrame {
+        uint8_t len        = 0;     // Byte in data, 0 = keiner
+        uint8_t rssi       = 0;     // hmu_rssi()
+        uint8_t copy_flags = 0;     // Repeater-Kopie dazu (ihr Flag-Byte, 0 = keine),
+        uint8_t copy_rssi  = 0;     // folgt dem Original mit Status 0x00
+        uint8_t data[64]{};         // Klartext ab Zaehler
+    };
+    // Aus on_asksin_rx_(), bevor ein Host den Rahmen bekommt: Weckrahmen (oder
+    // Auftragsantwort mit Weck-Flag), auf den wake_reply_() antworten wird.
+    // Haelt die Auftraege an das Geraet und merkt sich mit report den Rahmen
+    // fuer die Legacy-Verbindungen. wake_hold_copy_() legt die Repeater-Kopie
+    // dazu; false, wenn ihr Original nicht (mehr) gehalten wird.
+    void        wake_hold_(const struct AskSinFrame& af, uint32_t orig_start_us, bool report);
+    bool        wake_hold_copy_(const struct AskSinFrame& af);
     // Aus wake_reply_(): A112 an id (Zaehler cnt, Absender own) gesendet (Start
     // sent_at_us) bzw. entfallen. Aus on_asksin_rx_(): ist Rahmen m (Start
     // ack_start_us) die Quittung des Geraets auf das offene A112, gibt
-    // note_wake_acked_() beim ersten Mal den Auftrag an das Geraet frei und
-    // liefert true, danach nur noch fuer deren Repeater-Kopie (0x40, bis
+    // note_wake_acked_() beim ersten Mal den Auftrag an das Geraet und den
+    // gehaltenen Weckrahmen (held) frei und liefert true, danach nur noch fuer
+    // deren Repeater-Kopie (0x40, bis
     // kCopyWindowUs): eine spaetere Quittung mit demselben Zaehler kann die
     // Antwort auf einen Auftrag mit diesem Zaehler sein. Ist ein solcher
     // Auftrag seit dem A112 schon gesendet (SendJob::sent_at_us), gehoert jede
@@ -328,27 +344,63 @@ private:
     void        note_wake_sent_(const uint8_t* id, uint8_t cnt, const uint8_t* own,
                                 uint32_t sent_at_us);
     void        note_wake_dropped_(const uint8_t* id);
-    bool        note_wake_acked_(const uint8_t* m, uint32_t ack_start_us);
-    // job_mtx_ MUSS gehalten sein. true = m (Start start_us) ist die Quittung
-    // auf das zuletzt gesendete A112: Typ 02, gleicher Zaehler, vom Geraet an
-    // den Absender des A112, hoechstens kWakeAckMatchUs nach dessen Start.
-    bool        wake_ack_match_(const uint8_t* m, uint32_t start_us) const;
-    // Zuletzt gesendetes A112 (job_mtx_). Nur eines zugleich: ein zweites, auf
-    // einen Weckrahmen oder eine Auftragsantwort mit Weck-Flag, auch eines
-    // anderen Geraets, ueberschreibt das erste, dessen Auftrag dann erst nach
-    // Ablauf des Haltens sendet (Review 0229b N2).
+    bool        note_wake_acked_(const uint8_t* m, uint32_t ack_start_us, WakeFrame& held);
+    // Offenes A112 an ein Geraet, je Geraet ein Platz (job_mtx_), dazu der
+    // Weckrahmen, auf den es antwortet. Die Legacy-Verbindungen bekommen ihn
+    // erst mit der Quittung des Geraets auf das A112, mit Status 0x10, und
+    // diese Quittung gar nicht. So verhaelt sich ein HM-MOD-RPI-PCB mit
+    // Firmware 1.4.1 in einem Mitschnitt im FHEM-Forum (Thema 54511, 14.07.2016,
+    // 22:36:58 und 22:42:01, Weckrahmen eines HM-CC-TC, zwei weitere IOs hoeren
+    // mit): A112 des Moduls 121..123 ms nach dem Weckrahmen, Quittung des
+    // Geraets 129..130 ms nach dem A112, dann erst der Weckrahmen als `05 10`;
+    // die Quittung melden nur die beiden anderen IOs. Homegear erzeugt sie sich
+    // bei Status 0x10 deshalb selbst (Hm-Mod-Rpi-Pcb.cpp). 0.2.29 und 0.2.30
+    // meldeten den Weckrahmen sofort und die Quittung als eigenen Rahmen, beide
+    // mit Status 0x00 (Nutzerbericht 12.12.2026). Bleibt die Quittung aus, geht
+    // der Weckrahmen kWakeAckWaitUs nach dem Start des A112 mit 0x00 hinaus (aus
+    // dem Sende-Task, eine laufende Sendung verzoegert ihn), entfaellt das A112
+    // oder sendet das Geraet vorher etwas anderes, sofort; was das Modul in
+    // diesen Faellen meldet, ist nicht bekannt. Nicht
+    // gehalten wird eine Auftragsantwort mit Weck-Flag, der Auftraggeber wartet
+    // auf sie. Dual-Verbindungen bekommen jeden Rahmen sofort, auch die
+    // Quittung.
     struct WakePending {
-        bool     active = false;
-        bool     acked  = false;    // Quittung schon gesehen, Auftrag freigegeben
-        uint8_t  id[3]{};           // Geraet
-        uint8_t  own[3]{};          // Absender des A112 (eigene HMID)
-        uint8_t  cnt = 0;           // Zaehler des Weckrahmens und des A112
-        uint32_t sent_at_us = 0;    // Start des A112 (esp_timer, untere 32 Bit)
-        uint32_t acked_at_us = 0;   // Start der ersten Quittung darauf
+        bool      active = false;   // A112 gesendet, Quittung wird zugeordnet
+        bool      acked  = false;   // Quittung schon gesehen, Auftrag freigegeben
+        uint8_t   id[3]{};          // Geraet
+        uint8_t   own[3]{};         // Absender des A112 (eigene HMID)
+        uint8_t   cnt = 0;          // Zaehler des Weckrahmens und des A112
+        uint32_t  sent_at_us = 0;   // Start des A112 (esp_timer, untere 32 Bit)
+        uint32_t  acked_at_us = 0;  // Start der ersten Quittung darauf
+        WakeFrame held{};           // den Legacy-Verbindungen noch nicht gemeldet
     };
-    WakePending wake_{};
+    static constexpr size_t kWakes = 4;
+    WakePending wakes_[kWakes]{};
+    // Alle drei: job_mtx_ MUSS gehalten sein. wake_find_: Platz des Geraets oder
+    // nullptr. wake_slot_: Platz fuer einen neuen Weckrahmen von id -- der
+    // eigene, sonst ein freier, sonst der mit dem aeltesten A112; haelt er noch
+    // einen Rahmen, meldet ihn der Aufrufer. wake_ack_match_: true = m (Start
+    // start_us) ist die Quittung auf das A112 in w: Typ 02, gleicher Zaehler,
+    // vom Geraet an den Absender des A112, hoechstens kWakeAckMatchUs nach
+    // dessen Start.
+    WakePending* wake_find_(const uint8_t* id);
+    WakePending& wake_slot_(const uint8_t* id);
+    static bool  wake_ack_match_(const WakePending& w, const uint8_t* m, uint32_t start_us);
+    // report_wake_: gehaltenen Weckrahmen (und seine Kopie) an die Legacy-
+    // Verbindungen schreiben. wake_flush_: den von id, falls noch einer gehalten
+    // wird, mit Status 0x00. Beide nehmen Sperren selbst, weder job_mtx_ noch
+    // mtx_ darf gehalten sein.
+    void         report_wake_(const WakeFrame& f, uint8_t status);
+    void         wake_flush_(const uint8_t* id);
+    // Sende-Task: gehaltene Weckrahmen ohne Quittung melden, sobald
+    // kWakeAckWaitUs um ist. send_task_wait_ wartet hoechstens ticks auf eine
+    // Meldung, aber nicht ueber die naechste dieser Fristen hinaus.
+    void         send_task_wait_(TickType_t ticks);
+    TickType_t   wake_due_ticks_();
+    void         wake_expire_();
     // Auftraege an das Geraet bis zu seiner Quittung auf das A112 halten,
-    // laengstens so lange ab dessen Start. Im tsculfw-Mitschnitt vom 10.12.2026
+    // laengstens so lange ab dessen Start, den Weckrahmen fuer die
+    // Legacy-Verbindungen ebenso. Im tsculfw-Mitschnitt vom 10.12.2026
     // quittierte ein HM-CC-RT-DN 128 ms nach dem Start des A112; Reserve wie
     // bei kHoldPendingUs. Eine spaetere Quittung zaehlt bis kWakeAckMatchUs
     // noch (dann als Zusatzsendung des Auftrags).
@@ -417,9 +469,16 @@ private:
     // 10.12.2026). Ablauf wie tsculfw im Mitschnitt desselben Nutzers: A112
     // mit dem Zaehler des Weckrahmens und Flag A1, kAutoAckStartUs nach dessen
     // Start; der Auftrag an das Geraet wartet auf dessen Quittung und geht
-    // kResendAfterAckUs nach ihr hinaus. Was ein echtes HM-MOD-RPI-PCB hier
-    // sendet, ist nicht gemessen. Laeuft im AskSin-RX-Task wie auto_ack_().
-    void     wake_reply_(const struct AskSinFrame& af, uint32_t air_start_us);
+    // kResendAfterAckUs nach ihr hinaus. Ein HM-MOD-RPI-PCB sendet das A112
+    // ebenso, mit einem eigenen Zaehler (Mitschnitt siehe WakePending).
+    // wake_check_() entscheidet, ob af ein solcher Weckrahmen ist: New, oder
+    // Copy fuer die Repeater-Kopie eines schon behandelten; orig_start_us ist
+    // der Start des Originals. Je Rahmen nur einmal aufrufen, es traegt ihn als
+    // behandelt ein. wake_reply_() sendet das A112 auf einen New; vorher
+    // wake_hold_(). Beide laufen im AskSin-RX-Task wie auto_ack_().
+    enum class WakeKind : uint8_t { None, New, Copy };
+    WakeKind wake_check_(const struct AskSinFrame& af, uint32_t air_start_us, uint32_t& orig_start_us);
+    void     wake_reply_(const struct AskSinFrame& af, uint32_t orig_start_us);
 
     // Repeater-Kopien (Flag 0x40). Ein BidCoS-Repeater sendet einen Rahmen mit
     // RPTEN (0x80) noch einmal, mit 0x40 und sonst gleich, 44 ms nach dem Start
@@ -487,10 +546,15 @@ private:
     uint8_t fw_minor_ = 0x04;
     uint8_t fw_patch_ = 0x01;
 
-    // Counter fuer ungefragte APP_RECV-Frames. Steigt mit jeder rx-Broadcast,
-    // wraparound bei 0xFF -> 0x00. Startet bei 0 (verifiziert 2026-04-30
-    // gegen echte HM-MOD-RPI-PCB am Pi5-Header).
-    uint8_t rx_cnt_ = 0;
+    // Counter fuer ungefragte APP_RECV-Frames, wraparound bei 0xFF -> 0x00.
+    // Startet bei 0 (verifiziert 2026-04-30 gegen echte HM-MOD-RPI-PCB am
+    // Pi5-Header). Je Modus einer, gezaehlt wird nur, was hinausgeht: am echten
+    // Modul steigt er auch nach einem Weckrahmen mit Status 0x10 um genau 1, die
+    // nicht gemeldete Quittung hinterlaesst keine Luecke (Homegear-Mitschnitte
+    // von 2018, Firmware 1.4.1). Atomar, weil auch der Sende-Task meldet
+    // (report_wake_()).
+    std::atomic<uint32_t> rx_cnt_legacy_{0};
+    std::atomic<uint32_t> rx_cnt_dual_{0};
     // AskSin-CNT-Counter fuer LLMAC SEND (Mode-1). Multimacd liefert keinen
     // CNT in dst=0x03 cmd=0x06 — die echte DualCoPro-Firmware inkrementiert
     // intern. Wir tun's auch.
