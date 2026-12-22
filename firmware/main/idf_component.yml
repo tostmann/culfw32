@@ -22,6 +22,14 @@ dependencies:
     # 2026-10-11: 486c3ef — der SCAN_DONE-Handler der Lib holt nur noch die
     # Treffer ihrer eigenen Suche ab; vorher lieferte `EWS` immer 0 Netze.
     # (Dazwischen 31cfd22: nur das Arduino-Backend, hier nicht kompiliert.)
+    # 2026-12-21: 96735b4 — ein Improv-Rahmen direkt hinter einem einzelnen
+    # „I“ oder einem angebrochenen Magic („IMP“) ging vom SerialFilter ans
+    # Frontend statt an die Lib und blieb unbeantwortet (Fix 4e365a0, dazu
+    # derselbe Neuanfang im Parser der Lib, 688153c). Mit dazu: RPC 0x07 (Get
+    # Network State) wird nach Spezifikation beantwortet statt mit ERROR_NONE
+    # (219a3e9). Ethernet meldet main.cpp dabei selbst (ImprovBackend, nicht
+    # ueber die Lib-Option aus b58ecbd). Der USB-Reset-Guard (18c3e2a) wirkt
+    # erst, wenn die Firmware ihn aufruft; das tut sie nicht.
     git: https://github.com/tostmann/improv-wifi-busware.git
-    version: 486c3efb9ea2de95ee179aa5d230b6065db1b54d
+    version: 96735b4cbfcd5b0f870a73edfcb22b7b6cfd365e
     path: components/improv_wifi_busware

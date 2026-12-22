@@ -103,7 +103,7 @@ In `idf.py menuconfig` → "CULFW32 Configuration", individual radio classes (As
 
 1. **Flash & boot.** Connect USB-C, `idf.py flash monitor`.
 2. **WiFi provisioning** — three ways:
-   - **Improv-Serial**: open `install.busware.de` in the browser (Web Serial API), select CULFW32, enter SSID/PSK.
+   - **Improv-Serial**: open `install.busware.de` in the browser (Web Serial API), select CULFW32, enter SSID/PSK. With the W5500 Ethernet board at J1 the stick does not need WiFi: choose "Skip" when the dialog asks for the WiFi settings after the installation. As soon as the stick has an address over Ethernet, the dialog offers "Visit Device" with that address. If WiFi is connected as well, the link has the WiFi address.
    - **AP fallback**: `?wifi.mode=2` puts CULFW32 into AP mode (SSID = host name, `culfw32-xxxxxx`), then set the credentials via the web UI.
    - **ASCII**: via USB-CDC `EWs<SSID>`, `EWp<password>` and `EWm1`, then restart once with `B00` (see `docs/NetworkHowTo.md`).
 3. Open the **web UI**: `http://<culfw32-ip>` shows the tabs Config, Stats, Send, wM-Bus and Terminal.

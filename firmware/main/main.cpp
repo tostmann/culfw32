@@ -354,6 +354,32 @@ bool ota_auto_enabled() { return g_eeprom && g_eeprom->read_byte(ee::OTA_AUTO) =
 // UART0-Transport nur auf Wunsch (ee::UART_ENABLE == 1), sonst aus.
 bool uart_enabled() { return g_eeprom && g_eeprom->read_byte(ee::UART_ENABLE) == 1; }
 #endif
+#ifdef CONFIG_CULFW32_BUILD_IMPROV_SERIAL
+#ifdef CONFIG_CULFW32_BUILD_NET_W5500
+// Fuer Improv zaehlt auch Ethernet als Netz, aber nur in RPC 0x07 (Get Network
+// State): online mit URL, sobald der W5500 Link und Adresse hat; ist auch WLAN
+// verbunden, nennt die Lib dessen Adresse. RPC 0x02 bleibt der WLAN-Zustand, so
+// trennt es die Spezifikation. Meldet auch 0x02 "provisioned", laesst ESP Web
+// Tools 10.5.2 den Link nach dem Ziehen des Kabels stehen und zeigt nach der
+// WLAN-Einrichtung keinen zur neuen Adresse (22.12.2026, simulierter Stick).
+// Deshalb nicht Options::wiredNetifKey der Lib, das setzt beide. Es fragt auch
+// nur esp_netif_get_ip_info(), und das nennt eine statische Adresse (`Wid0`)
+// auch ohne Kabel. EthManager::ip4() verlangt den Link.
+class ImprovBackend final : public improv_wifi_busware::EspIdfWiFiBackend {
+public:
+    bool hasWiredInterface() override { return g_eth && g_eth->present(); }
+    std::string wiredIp() override {
+        const esp_ip4_addr_t ip{g_eth ? g_eth->ip4() : 0};
+        if (ip.addr == 0) return {};
+        char b[16];
+        snprintf(b, sizeof(b), IPSTR, IP2STR(&ip));
+        return b;
+    }
+};
+#else
+using ImprovBackend = improv_wifi_busware::EspIdfWiFiBackend;
+#endif
+#endif // CONFIG_CULFW32_BUILD_IMPROV_SERIAL
 
 void setup_config_registry(ConfigRegistry& cfg) {
     using E = ConfigEntry;
@@ -1946,7 +1972,7 @@ extern "C" void app_main(void) {
         // Lambda-/SinkFn-Adressen brauchen file-scope-Sichtbarkeit).
         struct ImprovGlobals {
             StreamBufferHandle_t      rx_buf;
-            ipw::EspIdfWiFiBackend    backend;
+            ImprovBackend             backend;
             ipw::ImprovWiFi*          inst;
             ipw::SerialFilter         filter;
             UsbCdcTransport::RxEmit   cur_emit;

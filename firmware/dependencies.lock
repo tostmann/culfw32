@@ -14,16 +14,16 @@ dependencies:
       type: idf
     version: 5.5.3
   improv_wifi_busware:
-    component_hash: 1da931123ac2acf520f57cfc046be7fda521cf5e095481db593cec26bb02db0b
+    component_hash: 89686b1c2e5eb52b6fb9e03e5ff5a11cbe682b797cdfc1b42b4c5a0ed6210ebc
     dependencies: []
     source:
       git: https://github.com/tostmann/improv-wifi-busware.git
       path: components/improv_wifi_busware
       type: git
-    version: 486c3efb9ea2de95ee179aa5d230b6065db1b54d
+    version: 96735b4cbfcd5b0f870a73edfcb22b7b6cfd365e
 direct_dependencies:
 - espressif/mdns
 - improv_wifi_busware
-manifest_hash: 9ecb4b6240b25f32233844d679055a8adb0fbd03280ca5ffb20a20a1248e4918
+manifest_hash: 29353a422fd88e2a13b9153e7a9c97115ad1124e11719b0a8c1e21c2ab598eaa
 target: esp32c6
 version: 2.0.0
